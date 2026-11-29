@@ -61,6 +61,8 @@ extern unsigned int linux64_vint[LINUX64_CPU_SLOTS];
 extern unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS];
 /* The host's events not taken yet (LINUX64_EVENT_*): or'ed in by the host with the boot CPU's pending word, both atomically */
 extern unsigned int linux64_host_events;
+/* Host-to-guest network RX interrupt flag (set by xnu.ko on fki_net_xmit; delivered to wake XnuEthernet) */
+extern volatile unsigned int linux64_net_rx_irq;
 /* enum linux64_counter */
 extern unsigned long linux64_dbg[LINUX64_NCOUNTERS];
 
@@ -135,6 +137,8 @@ void linux64_assert_report(const char *file, int line, const char *expr);
 void linux64_ipi_take(void);
 /* bsd/kern/linux64_host.c: the host's events, from linux64_ipi_take: each to the thread call of what waits for it */
 void linux64_host_events_take(void);
+/* bsd/kern/linux64_host.c: wake XnuEthernet RX thread if the host signaled pending frames */
+void linux64_net_deliver_irq(void);
 /* signal a CPU (kexts/XnuCPU's IOCPU::signalCPU): its logical number */
 void linux64_cpu_signal(unsigned int cpu);
 /* bsd/kern/kern_trustcache.c, libkern/amfi/amfi.c */
