@@ -123,15 +123,45 @@ def turn_credentials(secret_file, ttl=600):
     username = '%d:xnu' % (int(time.time()) + ttl)
     cred = base64.b64encode(hmac.new(secret, username.encode('utf-8'), hashlib.sha1).digest()).decode('ascii')
     return username, cred
+
+
+def gst_ice_uris(ice_servers):
+    """Convert browser RTCIceServer dicts into GStreamer webrtcbin turn:// / stun:// URIs."""
+    turn_uris, stun_uris = [], []
+    for srv in ice_servers or []:
+        if not isinstance(srv, dict):
+            continue
+        urls = srv.get('urls', [])
+        if isinstance(urls, str):
+            urls = [urls]
+        user = str(srv.get('username') or '')
+        cred = str(srv.get('credential') or '')
+        for raw in urls:
+            if not isinstance(raw, str):
+                continue
+            if raw.startswith(('turn:', 'turns:')):
+                scheme, rest = raw.split(':', 1)
+                rest = rest.lstrip('/')
+                auth = '%s:%s@' % (urllib.parse.quote(user, safe=''), urllib.parse.quote(cred, safe='')) if user else ''
+                turn_uris.append('%s://%s%s' % (scheme, auth, rest))
+            elif raw.startswith('stun:'):
+                rest = raw.split(':', 1)[1].lstrip('/')
+                stun_uris.append('stun://%s' % rest)
+    return turn_uris, stun_uris
+
+
 MEDIA_PORTS = 8
 
 
 class Session:
     """One viewer: the screen into an encoder into webrtcbin, the input channel back."""
-    def __init__(self, a, inp):
+    def __init__(self, a, inp, remote_offer=None, extra_ice_servers=None):
         self.a, self.input, self.closed = a, inp, False
+        self.remote_offer = remote_offer
         self.pushed = self.reads = 0
         self.started = time.time()
+        self.channel = None
+        self.use_turn_relay = False
         w, h = a.width, a.height
         if a.codec == 'vp8':
             enc = ('vp8enc deadline=1 cpu-used=10 threads=3 error-resilient=default keyframe-max-dist=600 end-usage=cbr '
@@ -149,7 +179,15 @@ class Session:
         ice = self.wb.get_property('ice-agent')
         KEEP.append(ice)   # webrtcbin holds it by a floating reference, which the binding takes: never let go of it here
         self.turn_ice = None
-        if a.turn_server:
+        dyn_turns, dyn_stuns = gst_ice_uris(extra_ice_servers)
+        if dyn_turns:
+            self.use_turn_relay = True
+            ice.set_property('ice-udp', True); ice.set_property('ice-tcp', False)
+            self.wb.set_property('ice-transport-policy', GstWebRTC.WebRTCICETransportPolicy.RELAY)
+            for uri in dyn_turns:
+                self.wb.emit('add-turn-server', uri)
+        elif a.turn_server:
+            self.use_turn_relay = True
             u, c = turn_credentials(a.turn_secret_file)
             turn_local = a.turn_local or a.turn_server
             uri = 'turn://%s:%s@%s?transport=udp' % (urllib.parse.quote(u, safe=''), urllib.parse.quote(c, safe=''), turn_local)
@@ -161,20 +199,62 @@ class Session:
                 'username': u, 'credential': c,
             }]
         else:
+            if dyn_stuns:
+                self.wb.set_property('stun-server', dyn_stuns[0])
             # A few ports, not one: the connections of a viewer that just left keep its port for a minute (TIME_WAIT), and
             # the next viewer's listener could not bind it (no candidate was ever gathered: "no offer" for a minute).
             ice.set_property('min-rtp-port', a.media_port); ice.set_property('max-rtp-port', a.media_port + MEDIA_PORTS - 1)
-            ice.set_property('ice-tcp', True); ice.set_property('ice-udp', a.advertise != '127.0.0.1')
+            ice.set_property('ice-tcp', True); ice.set_property('ice-udp', a.advertise != '127.0.0.1' or bool(dyn_stuns))
         self.offer, self.offered, self.gathered = None, threading.Event(), threading.Event()
-        self.wb.connect('on-negotiation-needed', self.negotiate)
+        if not remote_offer:
+            self.wb.connect('on-negotiation-needed', self.negotiate)
+        else:
+            self.wb.connect('on-data-channel', self.on_data_channel)
         self.wb.connect('notify::ice-gathering-state', self.gathering)
         self.wb.connect('notify::connection-state', self.state)
         self.pipe.set_state(Gst.State.READY)
-        self.channel = self.wb.emit('create-data-channel', 'input', None)
-        if self.channel:
-            self.channel.connect('on-message-string', self.on_message)
+        if not remote_offer:
+            self.channel = self.wb.emit('create-data-channel', 'input', None)
+            if self.channel:
+                self.channel.connect('on-message-string', self.on_message)
         self.pipe.set_state(Gst.State.PLAYING)
+        if remote_offer:
+            GLib.idle_add(self.accept_offer, remote_offer)
         threading.Thread(target=self.frames, daemon=True).start()
+
+    def on_data_channel(self, _wb, channel):
+        self.channel = channel
+        channel.connect('on-message-string', self.on_message)
+
+    def accept_offer(self, sdp):
+        res, msg = GstSdp.SDPMessage.new_from_text(sdp)
+        if res != GstSdp.SDPResult.OK:
+            print('bad remote offer SDP', file=sys.stderr, flush=True)
+            self.offered.set(); self.gathered.set()
+            return False
+        desc = GstWebRTC.WebRTCSessionDescription.new(GstWebRTC.WebRTCSDPType.OFFER, msg)
+        def on_remote_set(_p):
+            def on_answer_created(promise):
+                reply = promise.get_reply()
+                ans = reply.get_value('answer') if reply and reply.has_field('answer') else None
+                if ans is None:
+                    print('no answer:', reply.to_string() if reply else promise.wait(), file=sys.stderr, flush=True)
+                    self.offered.set(); self.gathered.set()
+                    return
+                self.wb.emit('set-local-description', ans, Gst.Promise.new())
+                self.offered.set()
+            self.wb.emit('create-answer', None, Gst.Promise.new_with_change_func(on_answer_created))
+        self.wb.emit('set-remote-description', desc, Gst.Promise.new_with_change_func(on_remote_set))
+        return False
+
+    def add_ice_candidate(self, cand_obj):
+        if not isinstance(cand_obj, dict):
+            return
+        cand = cand_obj.get('candidate')
+        if not isinstance(cand, str) or not cand:
+            return
+        mline = int(cand_obj.get('sdpMLineIndex') or 0)
+        self.wb.emit('add-ice-candidate', mline, cand)
 
     def negotiate(self, wb):
         def created(promise):
@@ -199,15 +279,18 @@ class Session:
             GLib.idle_add(self.close)
 
     def local_offer(self):
-        """The offer once every candidate is in it, with the addresses the viewer can reach."""
+        """The local SDP (offer or answer) once every candidate is in it, with reachable addresses."""
         if not self.offered.wait(10) or not self.gathered.wait(10):
-            print('no offer after 10 s: offered %s, candidates gathered %s' % (self.offered.is_set(), self.gathered.is_set()), file=sys.stderr, flush=True)
+            print('no local sdp after 10 s: offered %s, candidates gathered %s' % (self.offered.is_set(), self.gathered.is_set()), file=sys.stderr, flush=True)
             return None
-        sdp, a, out = self.wb.get_property('local-description').sdp.as_text(), self.a, []
+        desc = self.wb.get_property('local-description')
+        if desc is None:
+            return None
+        sdp, a, out = desc.sdp.as_text(), self.a, []
         for line in sdp.split('\r\n'):
             if line.startswith('a=candidate:'):
                 f = line.split(' ')
-                if a.turn_server:
+                if self.use_turn_relay:
                     if 'typ' not in f or f[f.index('typ') + 1] != 'relay':
                         continue                  # relay-only: VM makes outbound UDP only, no host IP exposed
                 else:
@@ -399,25 +482,43 @@ start().catch(e => retry('failed: ' + e.message));
 
 
 def worker(a):
-    """One viewer, in a process of its own (started by the server): the offer out on stdout, the answer in on stdin."""
+    """One viewer, in a process of its own (started by the server): offerer (default) or answerer (--answerer)."""
     Gst.init(None)
-    session = Session(a, Input(a.input))
+    remote_offer, extra_ice = None, None
+    if a.answerer:
+        init_line = sys.stdin.readline()
+        try:
+            init_msg = json.loads(init_line)
+            remote_offer = init_msg.get('sdp')
+            extra_ice = init_msg.get('iceServers')
+        except (ValueError, AttributeError):
+            remote_offer = None
+        if not remote_offer:
+            print(json.dumps({'error': 'missing offer sdp'}), flush=True)
+            os._exit(1)
+    session = Session(a, Input(a.input), remote_offer=remote_offer, extra_ice_servers=extra_ice)
     signal.signal(signal.SIGTERM, lambda *_: session.close())
     signal.signal(signal.SIGUSR1, lambda *_: session.close(replaced=True))
-    sdp = session.local_offer()
-    payload = {'sdp': sdp}
-    if session.turn_ice:
-        payload['iceServers'] = session.turn_ice
-        payload['iceTransportPolicy'] = 'all'
-    print(json.dumps(payload), flush=True)
-    if sdp is None:
-        os._exit(1)
 
-    def answers():
+    def finish_handshake():
+        sdp = session.local_offer()
+        payload = {'sdp': sdp}
+        if session.turn_ice:
+            payload['iceServers'] = session.turn_ice
+            payload['iceTransportPolicy'] = 'all'
+        print(json.dumps(payload), flush=True)
+        if sdp is None:
+            os._exit(1)
+
+    def stdin_loop():
         for line in sys.stdin:
             try:
-                session.answer(json.loads(line)['sdp'])
-            except (ValueError, KeyError):
+                msg = json.loads(line)
+                if 'sdp' in msg and not a.answerer:
+                    session.answer(msg['sdp'])
+                elif 'candidate' in msg:
+                    GLib.idle_add(session.add_ice_candidate, msg['candidate'])
+            except (ValueError, KeyError, TypeError):
                 pass
         session.close()   # the server went away
 
@@ -425,7 +526,9 @@ def worker(a):
         while True:
             time.sleep(5)
             print(json.dumps({'frames': session.pushed, 'reads': session.reads, 'seconds': round(time.time() - session.started, 1)}), flush=True)
-    threading.Thread(target=answers, daemon=True).start()
+
+    threading.Thread(target=finish_handshake, daemon=True).start()
+    threading.Thread(target=stdin_loop, daemon=True).start()
     threading.Thread(target=report, daemon=True).start()
     GLib.MainLoop().run()
 
@@ -486,6 +589,46 @@ def serve(a, argv):
                         stop(); self.reply(500, 'application/json', b'{"error": "no offer"}'); return
                     threading.Thread(target=follow, args=(w,), daemon=True).start()
                 self.reply(200, 'application/json', json.dumps(offer_msg).encode())
+            elif self.path == '/offer':        # answerer mode for relay clients (radius-vm-agent)
+                try:
+                    req_msg = json.loads(body.decode('utf8', 'replace'))
+                    offer_sdp = req_msg.get('sdp') if isinstance(req_msg, dict) else None
+                    ice_servers = req_msg.get('iceServers') if isinstance(req_msg, dict) else None
+                except ValueError:
+                    offer_sdp, ice_servers = None, None
+                if not isinstance(offer_sdp, str) or not offer_sdp:
+                    self.reply(400, 'application/json', b'{"error": "missing sdp"}'); return
+                with state['lock']:
+                    stop(replaced=True)
+                    w = subprocess.Popen(
+                        [sys.executable, os.path.abspath(__file__), '--worker', '--answerer'] + argv,
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+                    state['worker'], state['stats'] = w, {}
+                    try:
+                        w.stdin.write(json.dumps({'sdp': offer_sdp, 'iceServers': ice_servers}) + '\n')
+                        w.stdin.flush()
+                    except OSError:
+                        stop(); self.reply(500, 'application/json', b'{"error": "worker write failed"}'); return
+                    line = w.stdout.readline() if select.select([w.stdout], [], [], 25)[0] else ''
+                    try:
+                        ans_msg = json.loads(line)
+                        sdp = ans_msg.get('sdp')
+                    except (ValueError, KeyError, AttributeError):
+                        ans_msg, sdp = {}, None
+                    if not sdp:
+                        stop(); self.reply(500, 'application/json', b'{"error": "no answer"}'); return
+                    threading.Thread(target=follow, args=(w,), daemon=True).start()
+                self.reply(200, 'application/json', json.dumps(ans_msg).encode())
+            elif self.path == '/ice' and state['worker'] and state['worker'].poll() is None:
+                try:
+                    ice_msg = json.loads(body.decode('utf8', 'replace'))
+                    cand = ice_msg.get('candidate') if isinstance(ice_msg, dict) else None
+                    if isinstance(cand, dict):
+                        state['worker'].stdin.write(json.dumps({'candidate': cand}) + '\n')
+                        state['worker'].stdin.flush()
+                    self.reply(200, 'application/json', b'{"ok": true}')
+                except (ValueError, OSError):
+                    self.reply(400, 'application/json', b'{"error": "invalid ice"}')
             elif self.path == '/answer' and state['worker'] and state['worker'].poll() is None:
                 try:
                     state['worker'].stdin.write(json.dumps({'sdp': body.decode('utf8', 'replace')}) + '\n')
@@ -519,6 +662,7 @@ def main():
     p.add_argument('--turn-secret-file', default='')
     p.add_argument('--codec', choices=('h264', 'vp8'), default='h264'); p.add_argument('--kbps', type=int, default=8000)
     p.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
+    p.add_argument('--answerer', action='store_true', help=argparse.SUPPRESS)
     a = p.parse_args()
     if a.turn_server and not a.turn_secret_file:
         sys.exit('--turn-server requires --turn-secret-file')
