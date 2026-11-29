@@ -150,6 +150,41 @@ def gst_ice_uris(ice_servers):
     return turn_uris, stun_uris
 
 
+def pick_offer_payload(remote_offer, codec):
+    """Pick the browser offer's matching RTP payload type for H264 (preferring constrained-baseline 42e0/4200) or VP8."""
+    if not remote_offer:
+        return 96
+    want = 'VP8' if codec == 'vp8' else 'H264'
+    pts = []
+    fmtp = {}
+    in_video = False
+    for raw in remote_offer.replace('\r\n', '\n').split('\n'):
+        if raw.startswith('m='):
+            in_video = raw.startswith('m=video ')
+            continue
+        if not in_video:
+            continue
+        if raw.startswith('a=rtpmap:'):
+            rest = raw[9:].split(' ', 1)
+            if len(rest) == 2 and rest[0].isdigit() and rest[1].upper().startswith(want + '/90000'):
+                pts.append(int(rest[0]))
+        elif raw.startswith('a=fmtp:'):
+            rest = raw[7:].split(' ', 1)
+            if len(rest) == 2 and rest[0].isdigit():
+                fmtp[int(rest[0])] = rest[1].lower()
+    if not pts:
+        return 96
+    if want == 'H264':
+        for prefix in ('profile-level-id=42e0', 'profile-level-id=4200'):
+            for pt in pts:
+                if prefix in fmtp.get(pt, '') and 'packetization-mode=1' in fmtp.get(pt, ''):
+                    return pt
+        for pt in pts:
+            if 'packetization-mode=1' in fmtp.get(pt, ''):
+                return pt
+    return pts[0]
+
+
 MEDIA_PORTS = 8
 
 
@@ -163,14 +198,15 @@ class Session:
         self.channel = None
         self.use_turn_relay = False
         w, h = a.width, a.height
+        pt = pick_offer_payload(remote_offer, a.codec)
         if a.codec == 'vp8':
             enc = ('vp8enc deadline=1 cpu-used=10 threads=3 error-resilient=default keyframe-max-dist=600 end-usage=cbr '
-                   'target-bitrate=%d lag-in-frames=0 ! rtpvp8pay ! application/x-rtp,media=video,encoding-name=VP8,clock-rate=90000,payload=96'
-                   % (a.kbps * 1000))
+                   'target-bitrate=%d lag-in-frames=0 ! rtpvp8pay pt=%d ! application/x-rtp,media=video,encoding-name=VP8,clock-rate=90000,payload=%d'
+                   % (a.kbps * 1000, pt, pt))
         else:
             enc = ('x264enc tune=zerolatency speed-preset=ultrafast bitrate=%d key-int-max=600 bframes=0 threads=3 sliced-threads=true ! '
-                   'video/x-h264,profile=constrained-baseline ! rtph264pay config-interval=-1 aggregate-mode=zero-latency ! '
-                   'application/x-rtp,media=video,encoding-name=H264,clock-rate=90000,payload=96' % a.kbps)
+                   'video/x-h264,profile=constrained-baseline ! rtph264pay pt=%d config-interval=-1 aggregate-mode=zero-latency ! '
+                   'application/x-rtp,media=video,encoding-name=H264,clock-rate=90000,payload=%d' % (a.kbps, pt, pt))
         self.pipe = Gst.parse_launch(
             'appsrc name=src is-live=true format=time do-timestamp=true block=false max-buffers=2 leaky-type=downstream '
             'caps=video/x-raw,format=BGRx,width=%d,height=%d,framerate=%d/1 ! videoconvert n-threads=2 ! video/x-raw,format=I420 ! '
@@ -182,9 +218,11 @@ class Session:
         dyn_turns, dyn_stuns = gst_ice_uris(extra_ice_servers)
         if dyn_turns:
             self.use_turn_relay = True
-            ice.set_property('ice-udp', True); ice.set_property('ice-tcp', False)
+            udp_turns = [u for u in dyn_turns if 'transport=tcp' not in u]
+            use_turns = udp_turns or dyn_turns
+            ice.set_property('ice-udp', True); ice.set_property('ice-tcp', not udp_turns)
             self.wb.set_property('ice-transport-policy', GstWebRTC.WebRTCICETransportPolicy.RELAY)
-            for uri in dyn_turns:
+            for uri in use_turns:
                 self.wb.emit('add-turn-server', uri)
         elif a.turn_server:
             self.use_turn_relay = True
