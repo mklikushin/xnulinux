@@ -1,0 +1,46 @@
+--- a/bsd/kern/linux64_host.c
++++ b/bsd/kern/linux64_host.c
+@@ -200,6 +200,42 @@
+ 	return (long)result;
+ }
+
++/* Zero-copy physical scatter-gather I/O on the system disk; returns bytes moved, or -errno (-38 if unsupported). */
++long linux64_disk_rw_sg(int write, const struct linux64_sg_ent *ents, uint32_t nents, unsigned long length, unsigned long offset);
++long
++linux64_disk_rw_sg(int write, const struct linux64_sg_ent *ents, uint32_t nents, unsigned long length, unsigned long offset)
++{
++	struct linux64_disk_sg_req q = {
++		.write = (uint64_t)write,
++		.off = offset,
++		.len = length,
++		.ents = ents,
++		.nents = nents,
++		.reserved = 0,
++		.result = -L64_ENOSYS,
++	};
++
++	if (linux64_hook == 0) {
++		return -L64_ENXIO;
++	}
++	linux64_call(LINUX64_CALL_DISK_RW_SG, &q);
++	return q.result;
++}
++
++/* Discard/TRIM `length` bytes at `offset` on the system disk; returns 0 or negative errno. */
++long linux64_disk_discard(unsigned long offset, unsigned long length);
++long
++linux64_disk_discard(unsigned long offset, unsigned long length)
++{
++	struct linux64_rw_req q = { .write = 0, .off = offset, .len = length, .buf = NULL, .result = -L64_ENOSYS };
++
++	if (linux64_hook == 0) {
++		return -L64_ENXIO;
++	}
++	linux64_call(LINUX64_CALL_DISK_DISCARD, &q);
++	return q.result;
++}
++
+ /*
+  * A host call: len bytes at req to a Linux service, its reply into reply (at most max bytes). The reply's length, or a
+  * negative errno. The CPU waits in the call.
+
