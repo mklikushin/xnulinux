@@ -61,9 +61,11 @@ for dst in sys.argv[2:]:
         sys.exit(f"refusing to overwrite SRC ({src}) with output path {dst}")
 PY
 GPU=${GPU:-$PWD/gpu/xnu-cpu-metal/dist/XnuCpuMetal.bundle}
-# bluetoothd: no Bluetooth controller; it fails to boot the chip and exits, and launchd starts it again every few seconds
+# Daemons for hardware the hosted system lacks (note: com.apple.bluetoothd stays enabled because
+# scripts/xnulinux-boot.sh passes bt-transport-override=10, and disabling bluetoothd while coreaudiod
+# runs causes BTAudioHALPlugin to spin launchd+coreaudiod at ~5,000 failed XPC lookups/s).
 DISABLE="com.apple.watchdogd com.apple.iomfb_bics_daemon com.apple.audiomxd com.apple.audio.coreaudiod com.apple.PerfPowerServices
- com.apple.PerfPowerServicesExtended com.apple.oahd com.apple.oahd-root-helper com.apple.bluetoothd ${DISABLE:-}"
+ com.apple.PerfPowerServicesExtended com.apple.oahd com.apple.oahd-root-helper ${DISABLE:-}"
 # Runs only when the run has failed (a run that succeeds takes the trap off first), so the exit status is not 0 already.
 cleanup() {
   local i m held=0
