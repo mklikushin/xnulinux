@@ -90,11 +90,11 @@ jobs:
           # ones until one is free
           for MB in ${RAM_MB:-3900 1950 900}; do
             sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; echo 1 | sudo tee /proc/sys/vm/compact_memory >/dev/null
-            : > /var/tmp/console-in; : > /var/tmp/xnu-input; : > /var/tmp/xnu-fb.raw; rm -f /var/tmp/xnu-keystore.bin; truncate -s 1M /var/tmp/xnu-keystore.bin
+            : > /var/tmp/xnu-input; : > /var/tmp/xnu-fb.raw; rm -f /var/tmp/xnu-keystore.bin; truncate -s 1M /var/tmp/xnu-keystore.bin
             START=$(date +%s)
             echo "=== ram_mb=$MB"
             sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus=1 ram_mb=$MB image=xnu/kc.bin disk=/var/tmp/empty.img \
-              root_uuid=$U boot_uuid=$U preboot_uuid=$U console_in=/var/tmp/console-in input_in=/var/tmp/xnu-input \
+              root_uuid=$U boot_uuid=$U preboot_uuid=$U input_in=/var/tmp/xnu-input \
               fb_dump=/var/tmp/xnu-fb.raw keystore=/var/tmp/xnu-keystore.bin bootargs='"amfi_get_out_of_my_way=1 lp-sip0=2050"' \
               > /var/tmp/xnu-insmod.log 2>&1 < /dev/null &
             for i in $(seq 1 60); do
