@@ -1,0 +1,15 @@
+---
+triple:          'arm64-apple-darwin'
+binary-path:     xnu-mount-workspace
+relocations:
+  - { offset: 0x26, size: 0x8, addend: 0x0, symName: _main, symObjAddr: 0x0, symBinAddr: 0x100000608, symSize: 0x83C }
+  - { offset: 0x59, size: 0x8, addend: 0x0, symName: _read_owned, symObjAddr: 0x89C, symBinAddr: 0x100000EA4, symSize: 0x160 }
+  - { offset: 0x7A, size: 0x8, addend: 0x0, symName: _read_owned.buf, symObjAddr: 0x57DC, symBinAddr: 0x100008128, symSize: 0x0 }
+  - { offset: 0x8F, size: 0x8, addend: 0x0, symName: _read_owned.used, symObjAddr: 0x87E0, symBinAddr: 0x10000B12C, symSize: 0x0 }
+  - { offset: 0x1C0, size: 0x8, addend: 0x0, symName: _write_owned, symObjAddr: 0x9FC, symBinAddr: 0x100001004, symSize: 0x108 }
+  - { offset: 0x3D9, size: 0x8, addend: 0x0, symName: _main, symObjAddr: 0x0, symBinAddr: 0x100000608, symSize: 0x83C }
+  - { offset: 0xBB0, size: 0x8, addend: 0x0, symName: _fail, symObjAddr: 0x83C, symBinAddr: 0x100000E44, symSize: 0x60 }
+  - { offset: 0xCF5, size: 0x8, addend: 0x0, symName: _fail, symObjAddr: 0x83C, symBinAddr: 0x100000E44, symSize: 0x60 }
+  - { offset: 0xD76, size: 0x8, addend: 0x0, symName: _read_owned, symObjAddr: 0x89C, symBinAddr: 0x100000EA4, symSize: 0x160 }
+  - { offset: 0xEF9, size: 0x8, addend: 0x0, symName: _write_owned, symObjAddr: 0x9FC, symBinAddr: 0x100001004, symSize: 0x108 }
+...
