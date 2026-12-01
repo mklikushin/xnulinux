@@ -35,6 +35,3 @@ com.apple.iokit.IOAVFamily
 com.apple.driver.AppleVirtualPlatform
 com.apple.driver.AppleVPCredentialManager
 com.apple.driver.AppleVPKeyStore
-# NFSv2/v3/v4.0 client VFS: disabled on apple-kc until AFK-surf/xnulinux#154 is resolved
-# (com.apple.filesystems.nfs at 0x2d58710-0x2df8630 overlaps our DEVELOPMENT kernel __TEXT_EXEC 0x2d60000-0x3858000).
-# com.apple.filesystems.nfs
