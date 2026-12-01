@@ -103,7 +103,7 @@ diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
 index 905630f..bb3367e 100644
 --- a/bsd/kern/linux64_host.c
 +++ b/bsd/kern/linux64_host.c
-@@ -251,3 +251,74 @@ linux64_hostcall(const void *req, unsigned long len, void *reply, unsigned long
+@@ -251,6 +251,77 @@ linux64_hostcall(const void *req, unsigned long len, void *reply, unsigned long
  	linux64_call(LINUX64_CALL_HOSTCALL, &q);
  	return q.result;
  }
@@ -178,6 +178,9 @@ index 905630f..bb3367e 100644
 +	}
 +	return (uint64_t)os_atomic_load(&linux64_sparse_hdr->mem_physmap_faults, acquire);
 +}
+
+ /*
+  * Byte channels (linux64/linux64_abi.h): a stream of bytes each way to the process that has the channel's device open on
 diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
 index 8bebebb..6ab758c 100644
 --- a/osfmk/vm/vm_resident.c
