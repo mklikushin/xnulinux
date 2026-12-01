@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Stream the hosted macOS screen from the Linux host over WebRTC, and take the viewer's pointer and keys back.
 
-The screen is read where xnu.ko dumps it (fb_dump; give xnu.ko fb_dump_ms=16 and a file in /dev/shm), encoded on the
-host (H.264 or VP8) and pushed to one browser; input comes back on a data channel and goes to XnuInput (input_in), as
+The screen is read either zero-copy from xnu.ko's /dev/xnu-fb device (works with fb_dump_ms=0, auto-selected when
+present) or from a raw fb_dump file (e.g. /dev/shm/xnu-fb.raw with an 8-byte seqlock trailer), encoded on the host
+(H.264 or VP8) and pushed to one browser; input comes back on a data channel and goes to XnuInput (input_in), as
 tools/hosted/xnu-input.py writes it. macOS takes no part: no Screen Sharing, no capture in the guest.
 
-    xnu-stream.py [--fb /dev/shm/xnu-fb.raw] [--screen 1280x800] [--input /var/tmp/xnu-input] [--fps 60]
+    xnu-stream.py [--fb auto|/dev/xnu-fb|/dev/shm/xnu-fb.raw] [--screen 1280x800] [--input /var/tmp/xnu-input] [--fps 60]
                   [--http 127.0.0.1:8555] [--media-port 8556] [--advertise 127.0.0.1] [--codec h264|vp8] [--kbps 8000]
 
 The page is http://<--http>/. With the default --advertise 127.0.0.1 the media goes over TCP to one of the eight ports
@@ -26,12 +27,57 @@ Not done yet: the pointer's image (macOS gives it as a layer of its own, which i
 browser's pointer, so it moves at once), and frames are read while the display may be writing them (a torn frame now
 and then). The page connects again by itself when the streamer or the hosted system restarts.
 """
-import argparse, base64, hashlib, hmac, json, mmap, os, select, signal, socket, struct, subprocess, sys, threading, time, urllib.parse
+import argparse, base64, fcntl, hashlib, hmac, json, mmap, os, select, signal, socket, stat, struct, subprocess, sys, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import gi
-gi.require_version('Gst', '1.0'); gi.require_version('GstWebRTC', '1.0'); gi.require_version('GstSdp', '1.0')
-from gi.repository import GLib, Gst, GstSdp, GstWebRTC  # noqa: E402
+GLib = Gst = GstSdp = GstWebRTC = None
+
+XNU_FB_DEV = '/dev/xnu-fb'
+XNU_FB_DEFAULT_FILE = '/dev/shm/xnu-fb.raw'
+XNU_FB_GET_INFO = (2 << 30) | (32 << 16) | (ord('F') << 8) | 1  # _IOR('F', 1, struct xnu_fb_info)
+
+
+def _load_gst():
+    global GLib, Gst, GstSdp, GstWebRTC
+    if Gst is not None:
+        return
+    import gi
+    gi.require_version('Gst', '1.0'); gi.require_version('GstWebRTC', '1.0'); gi.require_version('GstSdp', '1.0')
+    from gi.repository import GLib as _GLib, Gst as _Gst, GstSdp as _GstSdp, GstWebRTC as _GstWebRTC  # noqa: E402
+    GLib, Gst, GstSdp, GstWebRTC = _GLib, _Gst, _GstSdp, _GstWebRTC
+
+
+def resolve_fb_path(fb_arg):
+    """Resolve --fb: prefer zero-copy /dev/xnu-fb when present and readable, else fall back to /dev/shm/xnu-fb.raw."""
+    if fb_arg and fb_arg != 'auto':
+        return fb_arg
+    try:
+        st = os.stat(XNU_FB_DEV)
+        if stat.S_ISCHR(st.st_mode) and os.access(XNU_FB_DEV, os.R_OK):
+            return XNU_FB_DEV
+    except OSError:
+        pass
+    return XNU_FB_DEFAULT_FILE
+
+
+def probe_fb(path, width, height):
+    """Inspect a framebuffer source; returns (is_chrdev, width, height, size_bytes)."""
+    st = os.stat(path)
+    if stat.S_ISCHR(st.st_mode):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            buf = bytearray(32)
+            fcntl.ioctl(fd, XNU_FB_GET_INFO, buf, True)
+            w, h, _stride, _flags, size, _seq = struct.unpack('<IIIIQQ', buf)
+        finally:
+            os.close(fd)
+        if w == 0 or h == 0 or size < w * h * 4:
+            raise ValueError('%s returned invalid framebuffer geometry %dx%d (size %d)' % (path, w, h, size))
+        return True, w, h, w * h * 4
+    need = width * height * 4
+    if st.st_size < need:
+        raise ValueError('%s is smaller than a %dx%d screen: is the hosted system up, with xnu.ko fb_dump=%s?' % (path, width, height, path))
+    return False, width, height, need
 
 EV_SYN, EV_KEY, EV_REL, EV_ABS = 0, 1, 2, 3
 REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES, BTN_TOUCH = 0x0b, 0x0c, 0x14a
@@ -359,22 +405,29 @@ class Session:
             pass
 
     def frames(self):
-        """Poll the framebuffer dump every 2 ms so sparse keystrokes/clicks push immediately, while capping
-        continuous pushes at --fps (plus a keepalive every 0.5 s while the screen is still). When xnu.ko writes
-        the 8-byte seqlock at offset size (odd while writing, even when complete), retry torn reads."""
+        """Poll the framebuffer every 2 ms so sparse keystrokes/clicks push immediately, while capping
+        continuous pushes at --fps (plus a keepalive every 0.5 s while the screen is still). Supports both
+        zero-copy /dev/xnu-fb (works with fb_dump_ms=0) and raw fb_dump files with an 8-byte seqlock trailer."""
         a, size = self.a, self.a.width * self.a.height * 4
         f = open(a.fb, 'rb')
-        fsize = os.fstat(f.fileno()).st_size
-        mm = mmap.mmap(f.fileno(), size + 8 if fsize >= size + 8 else size, access=mmap.ACCESS_READ)
+        st = os.fstat(f.fileno())
+        is_chr = stat.S_ISCHR(st.st_mode)
+        if is_chr:
+            mm = mmap.mmap(f.fileno(), size, mmap.MAP_SHARED, mmap.PROT_READ)
+        else:
+            fsize = st.st_size
+            mm = mmap.mmap(f.fileno(), size + 8 if fsize >= size + 8 else size, access=mmap.ACCESS_READ)
         last, last_seq, last_push, poll, min_gap = None, 0, 0.0, 0.002, 1.0 / a.fps
         while not self.closed:
             t = time.monotonic()
-            if len(mm) < size + 8 and os.fstat(f.fileno()).st_size >= size + 8:
+            if not is_chr and len(mm) < size + 8 and os.fstat(f.fileno()).st_size >= size + 8:
                 mm.close()
                 mm = mmap.mmap(f.fileno(), size + 8, access=mmap.ACCESS_READ)
             since = t - last_push
             cur = None
-            if len(mm) >= size + 8:
+            if is_chr:
+                cur = mm[:size]
+            elif len(mm) >= size + 8:
                 for _ in range(6):
                     s1 = struct.unpack_from('<Q', mm, size)[0]
                     if s1 == 0:
@@ -691,8 +744,11 @@ def serve(a, argv):
 
 
 def main():
+    _load_gst()
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    p.add_argument('--fb', default='/dev/shm/xnu-fb.raw'); p.add_argument('--screen', default='1280x800')
+    p.add_argument('--fb', default='auto',
+                   help='framebuffer device or dump file (default: /dev/xnu-fb when readable, else /dev/shm/xnu-fb.raw)')
+    p.add_argument('--screen', default='1280x800')
     p.add_argument('--input', default='/var/tmp/xnu-input'); p.add_argument('--fps', type=int, default=60)
     p.add_argument('--http', default='127.0.0.1:8555'); p.add_argument('--media-port', type=int, default=8556)
     p.add_argument('--advertise', default='127.0.0.1'); p.add_argument('--host-ip', default='')
@@ -704,18 +760,22 @@ def main():
     a = p.parse_args()
     if a.turn_server and not a.turn_secret_file:
         sys.exit('--turn-server requires --turn-secret-file')
+    a.fb = resolve_fb_path(a.fb)
     a.width, a.height = (int(v) for v in a.screen.split('x'))
-    if os.path.getsize(a.fb) < a.width * a.height * 4:
-        sys.exit('%s is smaller than a %s screen: is the hosted system up, with xnu.ko fb_dump=%s?' % (a.fb, a.screen, a.fb))
-    if not a.host_ip:   # the address of the interface the default route leaves by
+    try:
+        is_chr, a.width, a.height, _fb_size = probe_fb(a.fb, a.width, a.height)
+    except (OSError, ValueError) as exc:
+        sys.exit(str(exc))
+    if not a.host_ip and not a.turn_server:   # the address of the interface the default route leaves by
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(('192.0.2.1', 9)); a.host_ip = s.getsockname()[0]; s.close()
     if a.worker:
         worker(a)
         return
+    fb_label = '%s (%dx%d zero-copy)' % (a.fb, a.width, a.height) if is_chr else '%s (%dx%d)' % (a.fb, a.width, a.height)
     if a.turn_server:
-        print('page http://%s/  media relay via %s (vm via %s)  %s %d kbit/s' % (a.http, a.turn_server, a.turn_local or a.turn_server, a.codec, a.kbps), flush=True)
+        print('page http://%s/  fb %s  media relay via %s (vm via %s)  %s %d kbit/s' % (a.http, fb_label, a.turn_server, a.turn_local or a.turn_server, a.codec, a.kbps), flush=True)
     else:
-        print('page http://%s/  media %s:%d-%d (offered as %s)  %s %d kbit/s' % (a.http, a.host_ip, a.media_port, a.media_port + MEDIA_PORTS - 1, a.advertise, a.codec, a.kbps), flush=True)
+        print('page http://%s/  fb %s  media %s:%d-%d (offered as %s)  %s %d kbit/s' % (a.http, fb_label, a.host_ip, a.media_port, a.media_port + MEDIA_PORTS - 1, a.advertise, a.codec, a.kbps), flush=True)
     serve(a, [x for x in sys.argv[1:] if x != '--worker'])
 
 
