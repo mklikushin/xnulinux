@@ -233,7 +233,8 @@ for p, label in (('Library/LaunchDaemons/xnulinux.awake.plist', 'xnulinux.awake'
                  ('Library/LaunchAgents/xnulinux.nosaver.plist', 'xnulinux.nosaver')):
     assert load(p)['Label'] == label, p
 dis = load('private/var/db/com.apple.xpc.launchd/disabled.plist')
-assert dis.get('com.apple.watchdogd') is True and dis.get('com.apple.bluetoothd') is True, dis
+assert dis.get('com.apple.watchdogd') is True and dis.get('com.apple.oahd') is True, dis
+assert 'com.apple.bluetoothd' not in dis, dis
 assert 'com.apple.WindowServer' not in dis and 'com.apple.loginwindow' not in dis, dis
 assert load('Library/Preferences/com.apple.keyboardtype.plist') == {'keyboardtype': {'22529-4617-0': 40}}
 assert open(f'{D}/private/etc/sysctl.conf').read() == 'kern.memorystatus_highwater_enabled=0\n'
