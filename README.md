@@ -119,7 +119,7 @@ Working on two arm64 Linux setups:
   - Boots to the full macOS desktop (Screen Sharing and SSH working) directly on bare-metal arm64 Linux with `CPUS=4`
     and 8 GiB of RAM reserved for XNU.
   - Renders on the GB10 (`Virtio-GPU Venus (NVIDIA GB10)`, `GPU=auto`) through `xnudrmd`'s virglrenderer backend for a
-    render node that is not virtio-gpu (`gpu/xnu-drm/xnudrmd_virgl.c`, virglrenderer 1.2.0: `tools/dgx-spark/README.md`),
+    render node that is not virtio-gpu (`gpu/xnu-drm/xnudrmd_virgl.c`, virglrenderer: `tools/dgx-spark/README.md`),
     or on the CPU (Mesa lavapipe, `GPU=off`).
 
 Shipping it as a hosted service (what is distributed, what a user installs to run Apple's macOS) is in
@@ -166,6 +166,16 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
    running.
 6. GPU (optional, on the Mac): `gpu/venus/build-darwin.sh` builds the hosted Vulkan driver, `gpu/xnu-cpu-metal/` the
    Metal plugin (see its README).
+
+## Release downloads
+
+Version tags publish `apple-kc-kit.tar.gz`, `XnuCpuMetal.bundle.tar.gz` and `SHA256SUMS` on
+[GitHub Releases](https://github.com/AFK-surf/xnulinux/releases). Verify the two archives with
+`sha256sum -c SHA256SUMS` (or `shasum -a 256 -c SHA256SUMS` on macOS). See
+[the hosted service guide](docs/hosted-service.md#22-the-kernel-kit) for setup and the kit layout.
+
+The `release` workflow also supports manual builds. Download the three files from its `release-assets`
+workflow artifact. To publish from a manual run, select an existing `v*` tag and enable `publish`.
 
 ## Repository layout and licenses
 

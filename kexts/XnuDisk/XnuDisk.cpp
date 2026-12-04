@@ -15,6 +15,7 @@
 #include <TargetConditionals.h>
 #undef TARGET_OS_OSX
 #define TARGET_OS_OSX 1
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -127,20 +128,27 @@ bool XnuDisk::start(IOService *provider)
         OSString *internal = OSString::withCString(kIOPropertyInternalKey);
         OSString *product = OSString::withCString(fProduct);
         OSString *vendor = OSString::withCString(fVendor);
-        OSString *medium = OSString::withCString(kIOPropertyMediumTypeSolidStateKey);
         protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, virt);
         protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, internal);
         device->setObject(kIOPropertyProductNameKey, product);
         device->setObject(kIOPropertyVendorNameKey, vendor);
-        if (medium)
-            device->setObject(kIOPropertyMediumTypeKey, medium);
+        IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+        OSData *medium = chosen ? OSDynamicCast(OSData, chosen->getProperty("disk-medium-type")) : nullptr;
+        const char *mediumName = (medium && medium->getLength() > 1 &&
+                                  !((const char *)medium->getBytesNoCopy())[medium->getLength() - 1])
+                                     ? (const char *)medium->getBytesNoCopy()
+                                     : kIOPropertyMediumTypeSolidStateKey;
+        OSString *type = OSString::withCString(mediumName);
+        if (type)
+            device->setObject(kIOPropertyMediumTypeKey, type);
+        OSSafeReleaseNULL(type);
+        OSSafeReleaseNULL(chosen);
         setProperty(kIOPropertyProtocolCharacteristicsKey, protocol);
         setProperty(kIOPropertyDeviceCharacteristicsKey, device);
         OSSafeReleaseNULL(virt);
         OSSafeReleaseNULL(internal);
         OSSafeReleaseNULL(product);
         OSSafeReleaseNULL(vendor);
-        OSSafeReleaseNULL(medium);
     }
     OSSafeReleaseNULL(protocol);
     OSSafeReleaseNULL(device);

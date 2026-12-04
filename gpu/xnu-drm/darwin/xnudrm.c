@@ -427,6 +427,25 @@ int drmIoctl(int fd, unsigned long request, void *arg)
 	return 0;
 }
 
+int xnudrm_guest_blob(int fd, void *ptr, uint64_t size, uint32_t *bo_handle, uint32_t *res_id)
+{
+	pthread_mutex_lock(&lk);
+	io_connect_t c = node_conn(fd);
+	pthread_mutex_unlock(&lk);
+	uint64_t in[2] = { (uint64_t)(uintptr_t)ptr, size }, out[2] = { 0, 0 };
+	uint32_t nout = 2;
+	if (!c) { errno = EBADF; return -1; }
+	kern_return_t kr = IOConnectCallScalarMethod(c, 4, in, 2, out, &nout);
+	if (kr != KERN_SUCCESS) {
+		if (debug()) fprintf(stderr, "xnudrm: guest blob of %llu bytes at %p: %#x\n", (unsigned long long)size, ptr, kr);
+		errno = EINVAL;
+		return -1;
+	}
+	*bo_handle = (uint32_t)out[0];
+	*res_id = (uint32_t)out[1];
+	return 0;
+}
+
 /* ---- mappings: mmap(node fd, offset) after DRM_IOCTL_VIRTGPU_MAP ---- */
 
 /*

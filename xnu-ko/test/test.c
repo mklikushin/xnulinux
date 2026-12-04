@@ -469,6 +469,8 @@ static struct {
 	int cpus; unsigned long ecpus;
 	const char *model, *soc, *gpu, *root_uuid, *boot_uuid, *preboot_uuid, *args;
 	int fb_w, fb_h, vm16k, md0;	/* md0: the root is a RAM disk or a host disk (rd=md0) */
+	const char *serial, *dram_type, *dram_vendor, *disk_medium;
+	unsigned long ecid;
 } want = { 1, 0, "VirtualMac2,1", 0, 0, 0, 0, 0, 0, 1280, 800, 1, 0 };
 
 static const struct xr_node *dt_root;
@@ -614,6 +616,7 @@ static int boot_data(uint64_t image_end)
 	/* /: IODTPlatformExpert's names; SecureDTFindEntry("name", "device-tree") (PE_init_platform) */
 	CK(xr_find(dt_root, "name", "device-tree") == dt_root, "the first node named \"device-tree\" is not the root");
 	str(dt_root, "/", "model", want.model);
+	if (want.serial) str(dt_root, "/", "serial-number", want.serial); else none(dt_root, "/", "serial-number");
 	if ((p = prop(dt_root, "/", "compatible", 0))) {	/* a list of strings: the platform's, then the model's */
 		static const char own[] = "xnulinux,linux64";
 		int listed = want.model[0] && strcmp(want.model, "xnulinux");
@@ -627,6 +630,9 @@ static int boot_data(uint64_t image_end)
 	n = at("/chosen");
 	u64(n, "/chosen", "dram-base", phys);		/* arm_init: gDramBase, 8 bytes */
 	u64(n, "/chosen", "dram-size", size);
+	if (want.dram_type) str(n, "/chosen", "dram-type", want.dram_type); else none(n, "/chosen", "dram-type");
+	if (want.dram_vendor) str(n, "/chosen", "dram-vendor", want.dram_vendor); else none(n, "/chosen", "dram-vendor");
+	if (want.disk_medium) str(n, "/chosen", "disk-medium-type", want.disk_medium); else none(n, "/chosen", "disk-medium-type");
 	if ((p = prop(n, "/chosen", "random-seed", 0))) {	/* bootseed_init asks PE_get_random_seed for 256 bytes, and all zero is no seed */
 		for (i = 0; i < (int)p->len && !p->val[i]; i++) ;
 		CK(p->len >= 256 && i < (int)p->len, "/chosen \"random-seed\": %u bytes%s; XNU's bootseed_init panics on fewer than 256, or on zeros", p->len,
@@ -644,7 +650,7 @@ static int boot_data(uint64_t image_end)
 	u32(n, "/chosen", "nvram-current-bank", 0);
 	str(n, "/chosen", "crypto-hash-method", "sha2-384");
 	prop(n, "/chosen", "chip-id", 4);		/* IOPlatformExpertDevice::generatePlatformUUID: 4 and 8 bytes */
-	prop(n, "/chosen", "unique-chip-id", 8);
+	u64(n, "/chosen", "unique-chip-id", want.ecid ? want.ecid : 0x584e554c4e58);	/* ecid=0: the platform's own */
 	prop(n, "/chosen", "board-id", 4);
 	prop(n, "/chosen", "chip-epoch", 4);
 	prop(n, "/chosen", "security-domain", 4);
@@ -728,6 +734,7 @@ static int boot_data(uint64_t image_end)
 	str(n, "/product", "unique-model", want.model);
 	str(n, "/product", "sub-product-type", want.model);
 	CK(xr_is_str(prop(n, "/product", "product-name", 0)), "/product \"product-name\" is not a string");
+	u32(n, "/product", "udid-version", 2);
 	if (want.soc) str(n, "/product", "product-soc-name", want.soc); else none(n, "/product", "product-soc-name");
 	/* /sgx: kexts/XnuCpuMetal matches "xnulinux,gpu" and takes a "model" of up to 64 bytes with its terminator */
 	n = at("/sgx");
@@ -990,6 +997,14 @@ static int c_names(void)
 	return insmod(0, handed);
 }
 static int c_names_empty(void) { small(); soc_name = ""; gpu_model = ""; return insmod(0, handed); }	/* a script's unset variables: none */
+static int c_hardware(void)
+{
+	small(); serial = (char *)(want.serial = "XN0123456789"); dram_type = (char *)(want.dram_type = "LPDDR5");
+	dram_vendor = (char *)(want.dram_vendor = "SK Hynix"); disk_medium = (char *)(want.disk_medium = "Solid State");
+	ecid = want.ecid = 0x2f1e3d4c5b6aUL;
+	return insmod(0, handed);
+}
+static int c_hardware_empty(void) { small(); serial = ""; dram_type = ""; dram_vendor = ""; disk_medium = ""; return insmod(0, handed); }
 static int c_model_own(void) { small(); model = (char *)(want.model = "xnulinux"); return insmod(0, handed); }	/* the platform's own name: once */
 static char longname[400000];
 static int c_model_78(void)	/* with the platform's name, the 96 bytes the module has for the list */
@@ -1862,6 +1877,8 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "a host CPU whose MPIDR has another's slot: the CPUs below it", c_cpus_slot },
 	{ "model, soc_name and gpu_model: in the root, /product and /sgx", c_names },
 	{ "soc_name and gpu_model given empty: no property", c_names_empty },
+	{ "serial, ecid, dram_type, dram_vendor and disk_medium: in the root and /chosen", c_hardware },
+	{ "serial, dram_type, dram_vendor and disk_medium given empty: no property", c_hardware_empty },
 	{ "model=xnulinux: listed once in the root's compatible", c_model_own },
 	{ "a model of 78 characters: the last that fits the root's compatible", c_model_78 },
 	{ "a soc_name the device tree has no room for is refused", c_name_huge },
