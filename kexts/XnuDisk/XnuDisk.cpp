@@ -167,7 +167,7 @@ bool XnuDisk::start(IOService *provider)
         linux64_disk_set_handler(diskEvent, this);
         registerService();
     }
-    IOLog("XnuDisk: %llu blocks of %llu bytes (%llu MB, %u bounce slots)\n", fBlocks, fBlockSize, bytes >> 20, fNumSlots);
+    IOLog("XnuDisk: %llu blocks of %llu bytes (%llu MB, %u bounce slots)\n", fBlocks, fBlockSize, bytes >> 20, kBounceSlots);
     return true;
 }
 
