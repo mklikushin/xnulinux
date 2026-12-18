@@ -2,32 +2,39 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Stream the hosted macOS screen from the Linux host over WebRTC, and take the viewer's pointer and keys back.
 
-The screen is read either zero-copy from xnu.ko's /dev/xnu-fb device (works with fb_dump_ms=0, auto-selected when
-present) or from a raw fb_dump file (e.g. /dev/shm/xnu-fb.raw with an 8-byte seqlock trailer), encoded on the host
-(H.264 or VP8) and pushed to one browser; input comes back on a data channel and goes to XnuInput (input_in), as
+The screen is read where xnu.ko dumps it (fb_dump; give xnu.ko fb_dump_ms=16 and a file in /dev/shm), encoded on the
+host (H.264 or VP8) and pushed to one browser; input comes back on a data channel and goes to XnuInput (input_in), as
 tools/hosted/xnu-input.py writes it. macOS takes no part: no Screen Sharing, no capture in the guest.
 
-    xnu-stream.py [--fb auto|/dev/xnu-fb|/dev/shm/xnu-fb.raw] [--screen 1280x800] [--input /var/tmp/xnu-input] [--fps 60]
+    xnu-stream.py [--fb /dev/shm/xnu-fb.raw] [--input /var/tmp/xnu-input] [--fps 60]
                   [--http 127.0.0.1:8555] [--media-port 8556] [--advertise 127.0.0.1] [--codec h264|vp8] [--kbps 8000]
+                  [--turn-server HOST:PORT --turn-secret-file PATH [--turn-local HOST:PORT]]
 
-The page is http://<--http>/. With the default --advertise 127.0.0.1 the media goes over TCP to one of the eight ports
-from --media-port up, for an ssh tunnel and no firewall change:
+On startup the server generates a random token and prints http://<--http>/?k=<token>. Requests with an unexpected Host
+header are rejected (blocking DNS rebinding), and POST /session and POST /answer require that token (via X-Xnu-Token or
+?k=...). With the default --advertise 127.0.0.1 the media goes over TCP to one of the eight ports from --media-port up,
+for an ssh tunnel and no firewall change:
     ssh -N -L 8555:127.0.0.1:8555 $(for p in 8556 8557 8558 8559 8560 8561 8562 8563; do echo -L $p:<host address>:$p; done) host
-then open http://127.0.0.1:8555/. --advertise <public address> offers UDP (and TCP) on those ports there instead: they
-must be open to the viewer, and the page needs its own access control before they are.
+then open the printed URL. --advertise <public address> offers UDP (and TCP) on those ports there instead: they must be
+open to the viewer, and the page should still be placed behind TLS/access control if exposed on a public interface.
 
 Needs GStreamer 1.20 or later with webrtcbin, libnice, x264enc or vp8enc, and the Python bindings (Ubuntu:
 gstreamer1.0-plugins-{base,good,bad,ugly} gstreamer1.0-nice gir1.2-gst-plugins-bad-1.0 python3-gst-1.0).
+Run as the same user that started the hosted system: Linux's fs.protected_regular stops root from opening another user's
+--input file in sticky /var/tmp.
 
 A modifier is let go when the browser no longer reports it down or the page loses the keyboard (a system shortcut that
 takes the keyboard away never sends the key-up). Shortcuts the browser or the viewer's system keeps for itself (Command-W,
 Command-Tab) do not reach the page.
 
+The dump ends with 16 bytes: a 64-bit counter (odd while xnu.ko writes the rows), then the width and the height of the
+display's mode, whose rows start the file. The stream is in that mode and follows it when it changes (xnu.ko's fb_mode).
+The dump stands still while a host program shows the frames itself (tools/hosted/xnu-vt --output gpu).
+
 Not done yet: the pointer's image (macOS gives it as a layer of its own, which is not in the dump: the page shows the
-browser's pointer, so it moves at once), and frames are read while the display may be writing them (a torn frame now
-and then). The page connects again by itself when the streamer or the hosted system restarts.
+browser's pointer, so it moves at once). The page connects again by itself when the streamer or the hosted system restarts.
 """
-import argparse, base64, fcntl, hashlib, hmac, json, mmap, os, select, signal, socket, stat, struct, subprocess, sys, threading, time, urllib.parse
+import argparse, base64, fcntl, hashlib, hmac, json, math, mmap, secrets, os, select, signal, socket, stat, struct, subprocess, sys, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 GLib = Gst = GstSdp = GstWebRTC = None
@@ -43,7 +50,7 @@ def _load_gst():
         return
     import gi
     gi.require_version('Gst', '1.0'); gi.require_version('GstWebRTC', '1.0'); gi.require_version('GstSdp', '1.0')
-    from gi.repository import GLib as _GLib, Gst as _Gst, GstSdp as _GstSdp, GstWebRTC as _GstWebRTC  # noqa: E402
+    from gi.repository import GLib as _GLib, Gst as _Gst, GstSdp as _GstSdp, GstWebRTC as _GstWebRTC
     GLib, Gst, GstSdp, GstWebRTC = _GLib, _Gst, _GstSdp, _GstWebRTC
 
 
@@ -60,7 +67,7 @@ def resolve_fb_path(fb_arg):
     return XNU_FB_DEFAULT_FILE
 
 
-def probe_fb(path, width, height):
+def probe_fb(path, width=0, height=0):
     """Inspect a framebuffer source; returns (is_chrdev, width, height, size_bytes)."""
     st = os.stat(path)
     if stat.S_ISCHR(st.st_mode):
@@ -74,10 +81,15 @@ def probe_fb(path, width, height):
         if w == 0 or h == 0 or size < w * h * 4:
             raise ValueError('%s returned invalid framebuffer geometry %dx%d (size %d)' % (path, w, h, size))
         return True, w, h, w * h * 4
-    need = width * height * 4
-    if st.st_size < need:
-        raise ValueError('%s is smaller than a %dx%d screen: is the hosted system up, with xnu.ko fb_dump=%s?' % (path, width, height, path))
-    return False, width, height, need
+    mode = dump_mode(path)
+    if mode:
+        w, h = mode
+        return False, w, h, w * h * 4
+    if width and height:
+        need = width * height * 4
+        if st.st_size >= need:
+            return False, width, height, need
+    raise ValueError('%s has no frame: is the hosted system up, with xnu.ko fb_dump=%s?' % (path, path))
 
 EV_SYN, EV_KEY, EV_REL, EV_ABS = 0, 1, 2, 3
 REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES, BTN_TOUCH = 0x0b, 0x0c, 0x14a
@@ -108,29 +120,41 @@ class Input:
         self.out.write(b''.join(struct.pack('<HHi', *e) for e in events) + struct.pack('<HHi', EV_SYN, 0, 0))
 
     def message(self, m):
+        if not isinstance(m, dict):
+            return
         t = m.get('t')
         if t == 'release':   # the page lost the keyboard (another window, another tab): nothing stays down
             self.release_all()
             return
         if 'mods' in m:      # the modifiers the browser says are down: one whose key-up never came is let go
-            for bit, codes in MODIFIERS:
-                if not int(m['mods']) & bit:
-                    for code in codes:
-                        if code in self.held:
-                            self.key(code, False)
+            raw_mods = m['mods']
+            if isinstance(raw_mods, (int, float)) and not isinstance(raw_mods, bool) and math.isfinite(raw_mods):
+                mods_val = int(raw_mods)
+                for bit, codes in MODIFIERS:
+                    if not mods_val & bit:
+                        for code in codes:
+                            if code in self.held:
+                                self.key(code, False)
         if t == 'm':     # pointer at x, y, each 0..1 of the screen
-            x, y = (min(max(float(m[k]), 0.0), 1.0) for k in ('x', 'y'))
+            fx, fy = float(m['x']), float(m['y'])
+            if not (math.isfinite(fx) and math.isfinite(fy)):
+                return
+            x, y = min(max(fx, 0.0), 1.0), min(max(fy, 0.0), 1.0)
             self.send((EV_ABS, 0, int(x * 32767)), (EV_ABS, 1, int(y * 32767)))
         elif t == 'b' and m.get('b') in BUTTONS:
             self.key(BUTTONS[m['b']], bool(m.get('d')))
         elif t == 'k' and m.get('c') in CODES:
             self.key(CODES[m['c']], bool(m.get('d')))
-        elif t == 's':   # scrolling by pixels (y down, x right): XnuInput's scroll service, 120 units a line of 40 pixels
+        elif t == 's':   # scrolling by pixels (y down, x right): XnuInput's scroll service, 3 hi-res units/px (natural scrolling)
+            dx, dy = float(m.get('x', 0)), float(m.get('y', 0))
+            if not (math.isfinite(dx) and math.isfinite(dy)):
+                return
+            dx, dy = min(max(dx, -1e6), 1e6), min(max(dy, -1e6), 1e6)
             if m.get('g') and not self.touch:
                 self.touch = True
                 self.send((EV_KEY, BTN_TOUCH, 1))          # a gesture begins (only for a page opened with ?gestures=1)
-            self.sx += float(m.get('x', 0)) * 3
-            self.sy += float(m.get('y', 0)) * 3
+            self.sx += dx * 3
+            self.sy += dy * 3
             x, y = int(self.sx), int(self.sy)
             self.sx -= x; self.sy -= y
             events = [(EV_REL, c, v) for c, v in ((REL_HWHEEL_HI_RES, x), (REL_WHEEL_HI_RES, y)) if v]
@@ -139,7 +163,14 @@ class Input:
         elif t == 'se':  # the fingers left: the gesture ends
             self.end_scroll()
         elif t == 'w':   # wheel notches: y up positive, x right positive
-            events = [(EV_REL, c, int(v)) for c, v in ((8, m.get('y', 0)), (6, m.get('x', 0))) if int(v)]
+            events = []
+            for c, raw in ((8, m.get('y', 0)), (6, m.get('x', 0))):
+                fv = float(raw)
+                if not math.isfinite(fv):
+                    return
+                iv = int(min(max(fv, -2147483648.0), 2147483647.0))
+                if iv:
+                    events.append((EV_REL, c, iv))
             if events:
                 self.send(*events)
 
@@ -161,6 +192,17 @@ class Input:
 
 
 KEEP = []
+
+
+def dump_mode(path):
+    """The display's mode in xnu.ko's dump, (width, height); None while the dump has none."""
+    with open(path, 'rb') as f:
+        size = os.fstat(f.fileno()).st_size
+        if size < 16:
+            return None
+        f.seek(size - 16)
+        _, w, h = struct.unpack('<QII', f.read(16))
+    return (w, h) if w and h and w * h * 4 <= size - 16 else None
 
 
 def turn_credentials(secret_file, ttl=600):
@@ -317,6 +359,7 @@ class Session:
             self.offered.set(); self.gathered.set()
             return False
         desc = GstWebRTC.WebRTCSessionDescription.new(GstWebRTC.WebRTCSDPType.OFFER, msg)
+
         def on_remote_set(_p):
             def on_answer_created(promise):
                 reply = promise.get_reply()
@@ -363,9 +406,9 @@ class Session:
             GLib.idle_add(self.close)
 
     def local_offer(self):
-        """The local SDP (offer or answer) once every candidate is in it, with reachable addresses."""
+        """The offer once every candidate is in it, with the addresses the viewer can reach."""
         if not self.offered.wait(10) or not self.gathered.wait(10):
-            print('no local sdp after 10 s: offered %s, candidates gathered %s' % (self.offered.is_set(), self.gathered.is_set()), file=sys.stderr, flush=True)
+            print('no offer after 10 s: offered %s, candidates gathered %s' % (self.offered.is_set(), self.gathered.is_set()), file=sys.stderr, flush=True)
             return None
         desc = self.wb.get_property('local-description')
         if desc is None:
@@ -401,51 +444,45 @@ class Session:
     def on_message(self, _channel, text):
         try:
             self.input.message(json.loads(text))
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, OverflowError, struct.error):
             pass
 
     def frames(self):
         """Poll the framebuffer every 2 ms so sparse keystrokes/clicks push immediately, while capping
         continuous pushes at --fps (plus a keepalive every 0.5 s while the screen is still). Supports both
-        zero-copy /dev/xnu-fb (works with fb_dump_ms=0) and raw fb_dump files with an 8-byte seqlock trailer."""
+        zero-copy /dev/xnu-fb (works with fb_dump_ms=0) and raw fb_dump files with a 16-byte mode tail."""
         a, size = self.a, self.a.width * self.a.height * 4
         f = open(a.fb, 'rb')
         st = os.fstat(f.fileno())
         is_chr = stat.S_ISCHR(st.st_mode)
         if is_chr:
             mm = mmap.mmap(f.fileno(), size, mmap.MAP_SHARED, mmap.PROT_READ)
+            tail = -1
         else:
-            fsize = st.st_size
-            mm = mmap.mmap(f.fileno(), size + 8 if fsize >= size + 8 else size, access=mmap.ACCESS_READ)
+            mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+            tail = len(mm) - 16 if len(mm) >= size + 16 else -1
         last, last_seq, last_push, poll, min_gap = None, 0, 0.0, 0.002, 1.0 / a.fps
         while not self.closed:
             t = time.monotonic()
-            if not is_chr and len(mm) < size + 8 and os.fstat(f.fileno()).st_size >= size + 8:
-                mm.close()
-                mm = mmap.mmap(f.fileno(), size + 8, access=mmap.ACCESS_READ)
             since = t - last_push
             cur = None
-            if is_chr:
+            if is_chr or tail < 0:
                 cur = mm[:size]
-            elif len(mm) >= size + 8:
+            else:
                 for _ in range(6):
-                    s1 = struct.unpack_from('<Q', mm, size)[0]
-                    if s1 == 0:
-                        cur = mm[:size]
-                        break
+                    s1, w, h = struct.unpack_from('<QII', mm, tail)
                     if s1 & 1:
                         time.sleep(0.0005)
                         continue
+                    if (w, h) != (a.width, a.height):
+                        self.close()
                     if s1 == last_seq and last is not None and since <= 0.5:
                         break
                     buf = mm[:size]
-                    s2 = struct.unpack_from('<Q', mm, size)[0]
-                    if s1 == s2:
+                    if struct.unpack_from('<Q', mm, tail)[0] == s1:
                         cur, last_seq = buf, s1
                         break
                     time.sleep(0.0005)
-            else:
-                cur = mm[:size]
             self.reads += 1
             if cur is not None and ((cur != last and since >= min_gap) or since > 0.5):
                 last, last_push = cur, t
@@ -464,11 +501,12 @@ class Session:
         if not self.closed:
             self.closed = True
             if replaced and self.channel:
+                errs = (RuntimeError, TypeError, GLib.Error) if GLib is not None else (RuntimeError, TypeError)
                 try:
                     self.channel.emit('send-string', json.dumps({'t': 'replaced'}))
                     time.sleep(0.05)
-                except Exception:
-                    pass
+                except errs as e:
+                    print('replaced notice failed:', e, file=sys.stderr, flush=True)
             self.input.release_all()
             self.pipe.set_state(Gst.State.NULL)
             os._exit(0)   # a viewer is a process: its ports and its encoder go with it
@@ -482,6 +520,8 @@ video{position:absolute;inset:0;margin:auto;max-width:100%;max-height:100%;outli
 <video id=v autoplay muted playsinline tabindex=0></video><div id=s>connecting</div>
 <script>
 const v = document.getElementById('v'), s = document.getElementById('s');
+const token = new URLSearchParams(location.search).get('k') || '';
+const authHeaders = token ? { 'X-Xnu-Token': token } : {};
 let pc, ch, last = null, replaced = false;
 const send = m => { if (ch && ch.readyState === 'open') ch.send(JSON.stringify(m)); };
 let again = 0;
@@ -495,7 +535,10 @@ async function start() {
   clearTimeout(again);
   if (pc) { pc.onconnectionstatechange = null; pc.close(); }
   ch = null; last = null;
-  const offer = await (await fetch('session', { method: 'POST' })).json();
+  if (!token) { s.textContent = 'missing token: open the URL with ?k=... printed by xnu-stream.py'; return; }
+  const resp = await fetch('session', { method: 'POST', headers: authHeaders });
+  if (resp.status === 403) { s.textContent = 'forbidden: check the ?k=... token printed by xnu-stream.py'; return; }
+  const offer = await resp.json();
   if (!offer.sdp) throw new Error(offer.error || 'no offer');
   const cfg = offer.iceServers ? { iceServers: offer.iceServers, iceTransportPolicy: offer.iceTransportPolicy || 'all' } : undefined;
   pc = new RTCPeerConnection(cfg);
@@ -510,6 +553,7 @@ async function start() {
         if (JSON.parse(ev.data).t === 'replaced') {
           replaced = true;
           clearTimeout(again);
+          if (pc) { pc.onconnectionstatechange = null; pc.close(); }
           s.textContent = 'taken over by another tab — click to reconnect';
         }
       } catch {}
@@ -525,7 +569,7 @@ async function start() {
     pc.onicegatheringstatechange = () => pc.iceGatheringState === 'complete' && finish();
     pc.onicecandidate = e => { if (!e.candidate) finish(); else if (!fast && /typ (srflx|relay)/.test(e.candidate.candidate)) fast = setTimeout(finish, 150); };
   });
-  await fetch('answer', { method: 'POST', body: pc.localDescription.sdp });
+  await fetch('answer', { method: 'POST', headers: authHeaders, body: pc.localDescription.sdp });
 }
 function at(e) {   // the pointer's place on the screen, 0..1 each way, inside the picture as the page scales it
   const r = v.getBoundingClientRect(), a = (v.videoWidth || 16) / (v.videoHeight || 10);
@@ -541,9 +585,9 @@ v.addEventListener('pointerdown', e => { if (replaced) { start().catch(err => re
 v.addEventListener('pointerup', e => { send({ t: 'm', ...at(e) }); send({ t: 'b', b: e.button, d: 0, mods: mods(e) }); e.preventDefault(); });
 v.addEventListener('contextmenu', e => e.preventDefault());
 // Scrolling goes over by the pixel, as the browser reports it (two fingers on a trackpad, either way). With ?gestures=1
-// in the address it also goes over as a gesture that begins and, a moment after its last event, ends: what a swipe on
-// the other side waits for. That is off by default: a swipe on a notification was not dismissed with it, and before the
-// end of a gesture was sure to arrive, one such swipe stopped all scrolling there until the hosted system restarted.
+// in the address it also brackets events with BTN_TOUCH so XnuScroll sends Began/Ended phases after a 150 ms idle gap.
+// That stays opt-in: browsers do not expose finger-lift boundaries and already emit local momentum wheel events, so
+// synthesizing Ended on a timer triggers extra AppKit flick coasting in NSScrollView (and still does not dismiss banners).
 const gestures = new URLSearchParams(location.search).get('gestures') === '1';
 let scrollEnd = 0;
 v.addEventListener('wheel', e => {
@@ -566,7 +610,7 @@ window.xnuStats = async () => {   // for a check without a person: what arrives 
   }
   return o;
 };
-setInterval(async () => { if (!pc || pc.connectionState !== 'connected') return; const o = await xnuStats(); if (last) s.textContent = (o.frames - last.frames) + ' frames a second, ' + Math.round((o.bytes - last.bytes) * 8 / 1000) + ' kbit/s, wait ' + Math.round(o.jitterBufferMs || 0) + ' ms'; last = o; }, 1000);
+setInterval(async () => { if (replaced || !pc || pc.connectionState !== 'connected') return; const o = await xnuStats(); if (replaced) return; if (last) s.textContent = (o.frames - last.frames) + ' frames a second, ' + Math.round((o.bytes - last.bytes) * 8 / 1000) + ' kbit/s, wait ' + Math.round(o.jitterBufferMs || 0) + ' ms'; last = o; }, 1000);
 window.xnuSend = send;
 start().catch(e => retry('failed: ' + e.message));
 </script>'''
@@ -574,9 +618,10 @@ start().catch(e => retry('failed: ' + e.message));
 
 def worker(a):
     """One viewer, in a process of its own (started by the server): offerer (default) or answerer (--answerer)."""
+    _load_gst()
     Gst.init(None)
     remote_offer, extra_ice = None, None
-    if a.answerer:
+    if getattr(a, 'answerer', False):
         init_line = sys.stdin.readline()
         try:
             init_msg = json.loads(init_line)
@@ -605,7 +650,7 @@ def worker(a):
         for line in sys.stdin:
             try:
                 msg = json.loads(line)
-                if 'sdp' in msg and not a.answerer:
+                if 'sdp' in msg and not getattr(a, 'answerer', False):
                     session.answer(msg['sdp'])
                 elif 'candidate' in msg:
                     GLib.idle_add(session.add_ice_candidate, msg['candidate'])
@@ -617,54 +662,119 @@ def worker(a):
         while True:
             time.sleep(5)
             print(json.dumps({'frames': session.pushed, 'reads': session.reads, 'seconds': round(time.time() - session.started, 1)}), flush=True)
-
     threading.Thread(target=finish_handshake, daemon=True).start()
     threading.Thread(target=stdin_loop, daemon=True).start()
     threading.Thread(target=report, daemon=True).start()
     GLib.MainLoop().run()
 
 
-def serve(a, argv):
-    state = {'worker': None, 'stats': {}, 'lock': threading.Lock()}
+MAX_POST_BYTES = 1024 * 1024
 
-    def stop(replaced=False):
-        w = state['worker']
-        if w and w.poll() is None:
-            if replaced:
-                w.send_signal(signal.SIGUSR1)
-            else:
-                w.terminate()
-            try:
-                w.wait(3)
-            except subprocess.TimeoutExpired:
-                w.kill(); w.wait()
-        state['worker'] = None
 
-    def follow(w):   # the worker's reports, until it ends
-        for line in w.stdout:
-            try:
-                state['stats'] = json.loads(line)
-            except ValueError:
-                pass
+def _host_port(addr):
+    if addr.startswith('['):
+        host, sep, port = addr[1:].partition(']:')
+        if not sep:
+            raise ValueError('bad host:port: %s' % addr)
+        return host, int(port)
+    host, port = addr.rsplit(':', 1)
+    return host, int(port)
 
+
+def _fmt_host(host, port):
+    h = host.strip().lower()
+    if ':' in h and not h.startswith('['):
+        h = '[%s]' % h
+    out = {'%s:%d' % (h, port)}
+    if port == 80:
+        out.add(h)
+    return out
+
+
+def allowed_hosts(http_addr, advertise='', host_ip=''):
+    """Exact Host header values permitted for the HTTP control server (blocks DNS rebinding)."""
+    host, port = _host_port(http_addr)
+    names = {'127.0.0.1', 'localhost', '[::1]'}
+    if host not in ('0.0.0.0', '::', '[::]', ''):
+        names.add(host)
+    elif host_ip:
+        names.add(host_ip)
+    if advertise:
+        names.add(advertise)
+    allowed = set()
+    for name in names:
+        allowed.update(_fmt_host(name, port))
+    return allowed
+
+
+def resolve_host_ip(a):
+    if a.host_ip or a.turn_server:
+        return a.host_ip
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(('192.0.2.1', 9))
+        return s.getsockname()[0]
+    finally:
+        s.close()
+
+
+def make_handler(a, argv, state, stop, follow, token, valid_hosts):
     class Handler(BaseHTTPRequestHandler):
-        def reply(self, code, kind, body):
+        def reply(self, code, kind, body, extra_headers=None):
             self.send_response(code); self.send_header('Content-Type', kind)
             self.send_header('Content-Length', str(len(body))); self.send_header('Cache-Control', 'no-store')
+            for k, v in (extra_headers or ()):
+                self.send_header(k, v)
             self.end_headers(); self.wfile.write(body)
 
+        def _host_ok(self, check_origin=False):
+            req_host = (self.headers.get('Host') or '').strip().lower()
+            if req_host not in valid_hosts:
+                self.reply(403, 'text/plain', b'forbidden')
+                return False
+            if check_origin:
+                origin = (self.headers.get('Origin') or '').strip()
+                if origin and urllib.parse.urlsplit(origin).netloc.lower() != req_host:
+                    self.reply(403, 'text/plain', b'forbidden')
+                    return False
+            return True
+
+        def _token_ok(self, parsed):
+            q_token = urllib.parse.parse_qs(parsed.query).get('k', [''])[0]
+            provided = self.headers.get('X-Xnu-Token') or q_token
+            return bool(provided) and hmac.compare_digest(provided.encode('utf-8'), token.encode('utf-8'))
+
         def do_GET(self):
-            if self.path.split('?')[0] == '/':
-                self.reply(200, 'text/html; charset=utf-8', PAGE.encode())
-            elif self.path == '/stats':
+            if not self._host_ok():
+                return
+            route = urllib.parse.urlsplit(self.path).path
+            if route == '/':
+                self.reply(200, 'text/html; charset=utf-8', PAGE.encode(), extra_headers=(('Referrer-Policy', 'no-referrer'),))
+            elif route == '/stats':
                 w = state['worker']
                 self.reply(200, 'application/json', json.dumps({'viewer': bool(w and w.poll() is None), **state['stats']}).encode())
             else:
                 self.reply(404, 'text/plain', b'not found')
 
         def do_POST(self):
-            body = self.rfile.read(int(self.headers.get('Content-Length') or 0))
-            if self.path == '/session':       # one viewer: a new one replaces the old
+            if not self._host_ok(check_origin=True):
+                return
+            try:
+                length = int(self.headers.get('Content-Length') or 0)
+            except ValueError:
+                self.reply(400, 'text/plain', b'bad content-length'); return
+            if length < 0 or length > MAX_POST_BYTES:
+                self.reply(413 if length > MAX_POST_BYTES else 400, 'text/plain', b'bad content-length'); return
+            body = self.rfile.read(length) if length else b''
+            parsed = urllib.parse.urlsplit(self.path)
+            route = parsed.path
+            if route in ('/session', '/answer') and not self._token_ok(parsed):
+                if route == '/session':
+                    self.reply(403, 'application/json', b'{"error": "forbidden"}')
+                else:
+                    self.reply(403, 'text/plain', b'forbidden')
+                return
+            if route == '/session':       # one viewer: a new one replaces the old
                 with state['lock']:
                     stop(replaced=True)
                     w = subprocess.Popen([sys.executable, os.path.abspath(__file__), '--worker'] + argv, stdin=subprocess.PIPE,
@@ -680,7 +790,7 @@ def serve(a, argv):
                         stop(); self.reply(500, 'application/json', b'{"error": "no offer"}'); return
                     threading.Thread(target=follow, args=(w,), daemon=True).start()
                 self.reply(200, 'application/json', json.dumps(offer_msg).encode())
-            elif self.path == '/offer':        # answerer mode for relay clients (radius-vm-agent)
+            elif route == '/offer':        # answerer mode for relay clients (radius-vm-agent)
                 try:
                     req_msg = json.loads(body.decode('utf8', 'replace'))
                     offer_sdp = req_msg.get('sdp') if isinstance(req_msg, dict) else None
@@ -710,7 +820,7 @@ def serve(a, argv):
                         stop(); self.reply(500, 'application/json', b'{"error": "no answer"}'); return
                     threading.Thread(target=follow, args=(w,), daemon=True).start()
                 self.reply(200, 'application/json', json.dumps(ans_msg).encode())
-            elif self.path == '/ice' and state['worker'] and state['worker'].poll() is None:
+            elif route == '/ice' and state['worker'] and state['worker'].poll() is None:
                 try:
                     ice_msg = json.loads(body.decode('utf8', 'replace'))
                     cand = ice_msg.get('candidate') if isinstance(ice_msg, dict) else None
@@ -720,7 +830,7 @@ def serve(a, argv):
                     self.reply(200, 'application/json', b'{"ok": true}')
                 except (ValueError, OSError):
                     self.reply(400, 'application/json', b'{"error": "invalid ice"}')
-            elif self.path == '/answer' and state['worker'] and state['worker'].poll() is None:
+            elif route == '/answer' and state['worker'] and state['worker'].poll() is None:
                 try:
                     state['worker'].stdin.write(json.dumps({'sdp': body.decode('utf8', 'replace')}) + '\n')
                     state['worker'].stdin.flush()
@@ -733,8 +843,46 @@ def serve(a, argv):
         def log_message(self, *args):
             pass
 
-    host, port = a.http.rsplit(':', 1)
-    server = ThreadingHTTPServer((host, int(port)), Handler)
+    return Handler
+
+
+class _ThreadingHTTPServerV6(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+def make_http_server(http_addr, handler):
+    host, port = _host_port(http_addr)
+    cls = _ThreadingHTTPServerV6 if ':' in host else ThreadingHTTPServer
+    return cls((host, port), handler)
+
+
+def serve(a, argv, token=None):
+    token = token or secrets.token_hex(16)
+    state = {'worker': None, 'stats': {}, 'lock': threading.Lock()}
+
+    def stop(replaced=False):
+        w = state['worker']
+        if w and w.poll() is None:
+            if replaced:
+                w.send_signal(signal.SIGUSR1)
+            else:
+                w.terminate()
+            try:
+                w.wait(3)
+            except subprocess.TimeoutExpired:
+                w.kill(); w.wait()
+        state['worker'] = None
+
+    def follow(w):   # the worker's reports, until it ends
+        for line in w.stdout:
+            try:
+                state['stats'] = json.loads(line)
+            except ValueError:
+                pass
+
+    valid_hosts = allowed_hosts(a.http, advertise=a.advertise, host_ip=a.host_ip)
+    Handler = make_handler(a, argv, state, stop, follow, token, valid_hosts)
+    server = make_http_server(a.http, Handler)
     signal.signal(signal.SIGTERM, lambda *_: (stop(), os._exit(0)))
     try:
         server.serve_forever()
@@ -744,11 +892,10 @@ def serve(a, argv):
 
 
 def main():
-    _load_gst()
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     p.add_argument('--fb', default='auto',
                    help='framebuffer device or dump file (default: /dev/xnu-fb when readable, else /dev/shm/xnu-fb.raw)')
-    p.add_argument('--screen', default='1280x800')
+    p.add_argument('--screen', default='')
     p.add_argument('--input', default='/var/tmp/xnu-input'); p.add_argument('--fps', type=int, default=60)
     p.add_argument('--http', default='127.0.0.1:8555'); p.add_argument('--media-port', type=int, default=8556)
     p.add_argument('--advertise', default='127.0.0.1'); p.add_argument('--host-ip', default='')
@@ -761,22 +908,23 @@ def main():
     if a.turn_server and not a.turn_secret_file:
         sys.exit('--turn-server requires --turn-secret-file')
     a.fb = resolve_fb_path(a.fb)
-    a.width, a.height = (int(v) for v in a.screen.split('x'))
+    w_hint, h_hint = (int(v) for v in a.screen.split('x')) if a.screen else (0, 0)
     try:
-        is_chr, a.width, a.height, _fb_size = probe_fb(a.fb, a.width, a.height)
+        is_chr, a.width, a.height, _fb_size = probe_fb(a.fb, w_hint, h_hint)
     except (OSError, ValueError) as exc:
         sys.exit(str(exc))
-    if not a.host_ip and not a.turn_server:   # the address of the interface the default route leaves by
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(('192.0.2.1', 9)); a.host_ip = s.getsockname()[0]; s.close()
+    a.host_ip = resolve_host_ip(a)
+    _load_gst()
     if a.worker:
         worker(a)
         return
+    token = secrets.token_hex(16)
     fb_label = '%s (%dx%d zero-copy)' % (a.fb, a.width, a.height) if is_chr else '%s (%dx%d)' % (a.fb, a.width, a.height)
     if a.turn_server:
-        print('page http://%s/  fb %s  media relay via %s (vm via %s)  %s %d kbit/s' % (a.http, fb_label, a.turn_server, a.turn_local or a.turn_server, a.codec, a.kbps), flush=True)
+        print('page http://%s/?k=%s  fb %s  media relay via %s (vm via %s)  %s %d kbit/s' % (a.http, token, fb_label, a.turn_server, a.turn_local or a.turn_server, a.codec, a.kbps), flush=True)
     else:
-        print('page http://%s/  fb %s  media %s:%d-%d (offered as %s)  %s %d kbit/s' % (a.http, fb_label, a.host_ip, a.media_port, a.media_port + MEDIA_PORTS - 1, a.advertise, a.codec, a.kbps), flush=True)
-    serve(a, [x for x in sys.argv[1:] if x != '--worker'])
+        print('page http://%s/?k=%s  fb %s  media %s:%d-%d (offered as %s)  %s %d kbit/s' % (a.http, token, fb_label, a.host_ip, a.media_port, a.media_port + MEDIA_PORTS - 1, a.advertise, a.codec, a.kbps), flush=True)
+    serve(a, [x for x in sys.argv[1:] if x != '--worker'], token=token)
 
 
 if __name__ == '__main__':

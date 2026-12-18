@@ -4,14 +4,16 @@ Subject: [PATCH] linux64: event-driven net RX wakeup, batched RX, and jumbo MTU 
 ---
 --- a/bsd/kern/linux64_host.c	2026-11-29 10:22:47.590943411 +0000
 +++ b/bsd/kern/linux64_host.c	2026-11-29 10:40:50.766722943 +0000
-@@ -22,15 +22,25 @@
+@@ -25,17 +25,27 @@
  #include <sys/param.h>
  #include <sys/systm.h>
  #include <net/ethernet.h>
 +#include <kern/clock.h>
+ #include <kern/kalloc.h>
  #include <kern/locks.h>
 +#include <kern/sched_prim.h>
 +#include <kern/thread.h>
+ #include <mach/vm_param.h>
  #include <kern/thread_call.h>
  #include <os/atomic_private.h>
  #include <linux64/linux64.h>

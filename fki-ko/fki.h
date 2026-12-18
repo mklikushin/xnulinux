@@ -109,8 +109,10 @@ void *fki_phys_to_virt(fki_u64 pa);
 void fki_tlbi_va_all(unsigned long va);
 void fki_mem_info(fki_u64 *total_bytes, fki_u64 *avail_bytes);
 /*
- * The top foreign window: the L1 table that Linux's TTBR1 L0 entry for va points to. A foreign kernel may
- * own L1 entries Linux leaves empty in that table; fki_window_set installs one (then a full TLB flush).
+ * The top foreign window: the L1 table that Linux's TTBR1 L0 entry for va points to. On a 4K, 4-level (48-bit)
+ * TTBR1 host, if the top L0 entry (index 511) is empty, fki_window_l1() asks Linux to allocate and install that
+ * PUD/L1 table; Linux owns the table permanently (at most one 4 KiB page) and later loads reuse it. A foreign
+ * kernel may own L1 entries Linux leaves empty in that table; fki_window_set installs one (then a full TLB flush).
  */
 int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa);
 void fki_window_set(unsigned long long *slot, fki_u64 desc);
@@ -194,6 +196,11 @@ void *fki_thread_start(int (*fn)(void *), void *arg, int cpu, const char *name);
 void *fki_thread_start_host(int (*fn)(void *), void *arg, const char *name);
 void fki_thread_stop(void *thread);
 int fki_thread_should_stop(void);
+/*
+ * The calling task has a fatal signal pending (SIGKILL, or a fatal signal without a handler): it is being killed, as at
+ * shutdown, and its file I/O fails with -EINTR from now on. Callable with interrupts off.
+ */
+int fki_fatal_signal_pending(void);
 /* In a helper thread: sleep until *flag is non-zero or the thread is told to stop; fki_thread_wake() wakes it (callable
  * with interrupts off, after setting the flag) */
 void fki_thread_wait(const volatile unsigned long *flag);
@@ -283,6 +290,25 @@ long fki_chan_write(unsigned int chan, const void *buf, unsigned long len);
  * the device is not open, or this end's stream or the device's previous one is over and not left yet).
  */
 unsigned int fki_chan_state(unsigned int chan, unsigned long *in, unsigned long *out);
+/*
+ * Shared memory: a run of the foreign kernel's own memory that Linux processes map, from the character device
+ * /dev/xnu-shm (mmap, shared). What is in it is the two sides' own; neither is told when the other writes.
+ *
+ * fki_shm_publish names the run: whole pages of the foreign kernel's contiguous memory at physical address pa, at most
+ * FKI_SHM_MAX bytes, which the foreign kernel keeps where they are until the withdrawal. One publication at a time,
+ * and the foreign kernel in one of the two calls at a time. From inside fki_enter() or ordinary Linux context. 0, -EINVAL (not whole pages, none, or too many), -EFAULT
+ * (not the foreign kernel's memory), -EBUSY (one is published).
+ *
+ * fki_shm_withdraw ends it (nothing published: nothing happens), from ordinary Linux context: when it returns, no
+ * process has the memory mapped. A mapping that was there stays and reads zeros.
+ *
+ * The device: a file of it maps one publication. mmap() is -ENXIO while nothing is published and -ESTALE once what the
+ * file mapped is withdrawn (a new publication takes a new file). poll() says EPOLLIN when there is something this file
+ * can map, EPOLLHUP once what it mapped is withdrawn; lseek(SEEK_END) gives its size in bytes.
+ */
+#define FKI_SHM_MAX (1UL << 20)
+int fki_shm_publish(fki_u64 pa, unsigned long len);
+void fki_shm_withdraw(void);
 /*
  * Host events: what happens on the host's side of something the foreign kernel may be waiting on. FKI_EVENT_CHAN(n):
  * channel n's device opened or closed, wrote to an empty ring or read from a full one (the foreign end being open).

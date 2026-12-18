@@ -103,9 +103,9 @@ diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
 index 905630f..bb3367e 100644
 --- a/bsd/kern/linux64_host.c
 +++ b/bsd/kern/linux64_host.c
-@@ -251,6 +251,77 @@ linux64_hostcall(const void *req, unsigned long len, void *reply, unsigned long
- 	linux64_call(LINUX64_CALL_HOSTCALL, &q);
- 	return q.result;
+@@ -270,6 +270,77 @@ linux64_shm_publish(uint64_t pa, uint64_t len)
+ 	linux64_call(LINUX64_CALL_SHM, &q);
+ 	return (long)q.result;
  }
 +
 +/* Sparse shared-memory / balloon telemetry helpers (used by machdep.linux64.* sysctls). */
