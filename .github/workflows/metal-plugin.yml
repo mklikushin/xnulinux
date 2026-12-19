@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Build gpu/xnu-cpu-metal (XnuCpuMetal.bundle, arm64 + arm64e, with lavapipe and the Venus driver of gpu/venus) on a macOS
-# runner; the arm64e LLVM is cached.
+# runner. Every component (Vulkan loader, lavapipe, metal2vulkan, Venus, arm64e LLVM) is cached per architecture, keyed by
+# a hash of that component's inputs (scripts/cache-keys.py), so only changed components rebuild.
 name: metal-plugin
 "on":
   workflow_call:
@@ -37,51 +38,301 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Host
+      - name: Host and cache keys
+        id: keys
         run: |
           sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
           sw_vers; uname -m; xcodebuild -version; xcrun --show-sdk-path; sysctl -n hw.ncpu hw.memsize; df -h . | tail -1
-      - name: Tools (Homebrew, Python, Rust)
-        run: |
-          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
-          brew install meson ninja cmake pkgconf bison flex glslang zstd
-          brew install llvm@22 || brew install llvm
-          # Mesa must not find SPIRV-Tools (from glslang): the bundle would depend on Homebrew's dylib
-          brew unlink spirv-tools
-          [ -e /opt/homebrew/opt/llvm@22 ] || ln -s "$(brew --prefix llvm)" /opt/homebrew/opt/llvm@22
-          /opt/homebrew/opt/llvm@22/bin/llvm-config --version
-          rustup toolchain install 1.100.0 --profile minimal
-          rustup toolchain install nightly-2026-11-03-aarch64-apple-darwin --profile minimal --component rust-src
-      # from here on the steps are the README's, in its order
-      - name: Sources
-        run: scripts/fetch-sources.sh
-      - name: Python, bison, flex and the Vulkan headers under build/
-        run: scripts/setup-deps.sh
-      - name: Vulkan loader (arm64, arm64e)
-        run: scripts/build-vkloader-arm64e.sh
-      - name: lavapipe (arm64)
-        run: scripts/build-lavapipe.sh
-      - name: metal2vulkan bridge (arm64)
-        run: scripts/build-m2v.sh
-      - name: LLVM for arm64e (cache)
-        id: llvm
+          host_fp="${RUNNER_OS}|$(xcodebuild -version | tr '\n' ' ' | sed 's/[[:space:]]*$//')|sdk=$(xcrun --show-sdk-version)"
+          echo "host fingerprint: $host_fp"
+          python3 scripts/cache-keys.py --host "$host_fp" | tee -a "$GITHUB_OUTPUT"
+
+      # Per-component, per-arch caches (seeded on push to main, reused by PRs and release tags)
+      - name: Cache Vulkan loader (arm64)
+        id: vkloader_arm64
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            gpu/xnu-cpu-metal/build/vkloader-arm64-install
+            gpu/xnu-cpu-metal/build/vk-deps/vulkan-loader
+          key: ${{ steps.keys.outputs.vkloader_arm64 }}
+      - name: Cache Vulkan loader (arm64e)
+        id: vkloader_arm64e
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: gpu/xnu-cpu-metal/build/vkloader-arm64e-install
+          key: ${{ steps.keys.outputs.vkloader_arm64e }}
+      - name: Cache lavapipe (arm64)
+        id: lavapipe_arm64
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            gpu/xnu-cpu-metal/dist/lavapipe/lib/libvulkan_lvp.dylib
+            gpu/xnu-cpu-metal/dist/lavapipe/share
+          key: ${{ steps.keys.outputs.lavapipe_arm64 }}
+      - name: Cache lavapipe (arm64e)
+        id: lavapipe_arm64e
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            gpu/xnu-cpu-metal/dist/lavapipe-arm64e/lib/libvulkan_lvp.dylib
+            gpu/xnu-cpu-metal/dist/lavapipe-arm64e/share
+          key: ${{ steps.keys.outputs.lavapipe_arm64e }}
+      - name: Cache LLVM for arm64e
+        id: llvm_arm64e
+        if: steps.lavapipe_arm64e.outputs.cache-hit != 'true' || github.ref == 'refs/heads/main'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: gpu/xnu-cpu-metal/build/llvm-arm64e-install
-          key: llvm-arm64e-${{ runner.os }}-${{ hashFiles('gpu/xnu-cpu-metal/scripts/fetch-sources.sh', 'gpu/xnu-cpu-metal/scripts/build-llvm-arm64e.sh') }}
+          key: ${{ steps.keys.outputs.llvm_arm64e }}
+      - name: Cache metal2vulkan bridge (arm64)
+        id: m2v_arm64
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            gpu/xnu-cpu-metal/dist/m2v/lib/libxnu_m2v.dylib
+            gpu/xnu-cpu-metal/dist/m2v/include/xnu_m2v.h
+          key: ${{ steps.keys.outputs.m2v_arm64 }}
+      - name: Cache metal2vulkan bridge (arm64e)
+        id: m2v_arm64e
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            gpu/xnu-cpu-metal/dist/m2v-arm64e/lib/libxnu_m2v.dylib
+            gpu/xnu-cpu-metal/dist/m2v-arm64e/include/xnu_m2v.h
+          key: ${{ steps.keys.outputs.m2v_arm64e }}
+      - name: Cache Venus driver (arm64)
+        id: venus_arm64
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: gpu/xnu-cpu-metal/build/venus-darwin/out-arm64/lib/libvulkan_virtio.dylib
+          key: ${{ steps.keys.outputs.venus_arm64 }}
+      - name: Cache Venus driver (arm64e)
+        id: venus_arm64e
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: gpu/xnu-cpu-metal/build/venus-darwin/out-arm64e/lib/libvulkan_virtio.dylib
+          key: ${{ steps.keys.outputs.venus_arm64e }}
+
+      # Incremental Cargo caches restored only when metal2vulkan itself misses
+      - name: Cache Cargo registry (on metal2vulkan miss)
+        if: steps.m2v_arm64.outputs.cache-hit != 'true' || steps.m2v_arm64e.outputs.cache-hit != 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+          key: ${{ steps.keys.outputs.cargo_registry }}
+          restore-keys: mp-v1-cargo-registry-
+      - name: Cache Cargo deps (arm64, on metal2vulkan miss)
+        if: steps.m2v_arm64.outputs.cache-hit != 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            gpu/xnu-cpu-metal/src/xnu-m2v-bridge/target/aarch64-apple-darwin/release
+            gpu/xnu-cpu-metal/src/xnu-m2v-bridge/target/release
+          key: ${{ steps.keys.outputs.cargo_arm64 }}
+          restore-keys: mp-v1-cargo-arm64-
+      - name: Cache Cargo deps (arm64e, on metal2vulkan miss)
+        if: steps.m2v_arm64e.outputs.cache-hit != 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            gpu/xnu-cpu-metal/src/xnu-m2v-bridge/target/arm64e-apple-darwin/release
+            gpu/xnu-cpu-metal/src/xnu-m2v-bridge/target/release
+          key: ${{ steps.keys.outputs.cargo_arm64e }}
+          restore-keys: mp-v1-cargo-arm64e-
+
+      - name: Plan rebuilds
+        id: plan
+        env:
+          HIT_VK_64: ${{ steps.vkloader_arm64.outputs.cache-hit }}
+          HIT_VK_64E: ${{ steps.vkloader_arm64e.outputs.cache-hit }}
+          HIT_LVP_64: ${{ steps.lavapipe_arm64.outputs.cache-hit }}
+          HIT_LVP_64E: ${{ steps.lavapipe_arm64e.outputs.cache-hit }}
+          HIT_LLVM_64E: ${{ steps.llvm_arm64e.outputs.cache-hit }}
+          HIT_M2V_64: ${{ steps.m2v_arm64.outputs.cache-hit }}
+          HIT_M2V_64E: ${{ steps.m2v_arm64e.outputs.cache-hit }}
+          HIT_VENUS_64: ${{ steps.venus_arm64.outputs.cache-hit }}
+          HIT_VENUS_64E: ${{ steps.venus_arm64e.outputs.cache-hit }}
+          REF: ${{ github.ref }}
+        run: |
+          need_llvm_arm64e=false
+          if { [ "$HIT_LVP_64E" != "true" ] || [ "$REF" = "refs/heads/main" ]; } && [ "$HIT_LLVM_64E" != "true" ]; then
+            need_llvm_arm64e=true
+          fi
+
+          sources=()
+          add_src() { case " ${sources[*]:-} " in *" $1 "*) ;; *) sources+=("$1");; esac; }
+          brew_pkgs=()
+          add_pkg() { case " ${brew_pkgs[*]:-} " in *" $1 "*) ;; *) brew_pkgs+=("$1");; esac; }
+
+          need_setup_deps=false
+          need_llvm_brew=false
+          need_unlink_spirv=false
+          need_rust_stable=false
+          need_rust_nightly=false
+
+          if [ "$HIT_VK_64" != "true" ] || [ "$HIT_VK_64E" != "true" ]; then
+            add_src vulkan-loader
+            add_pkg cmake; add_pkg ninja; add_pkg bison; add_pkg flex
+            need_setup_deps=true
+          fi
+          if [ "$HIT_LVP_64" != "true" ] || [ "$HIT_LVP_64E" != "true" ]; then
+            add_src mesa
+            add_pkg meson; add_pkg ninja; add_pkg cmake; add_pkg pkgconf; add_pkg bison; add_pkg flex; add_pkg glslang; add_pkg zstd
+            need_setup_deps=true
+            need_unlink_spirv=true
+          fi
+          if [ "$HIT_LVP_64" != "true" ]; then
+            need_llvm_brew=true
+          fi
+          if [ "$need_llvm_arm64e" = "true" ]; then
+            add_src llvm
+            add_pkg cmake; add_pkg ninja; add_pkg bison; add_pkg flex
+            need_setup_deps=true
+          fi
+          if [ "$HIT_M2V_64" != "true" ]; then
+            add_src metal2vulkan
+            need_rust_stable=true
+          fi
+          if [ "$HIT_M2V_64E" != "true" ]; then
+            add_src metal2vulkan
+            add_src adrenometal
+            add_pkg cmake; add_pkg ninja; add_pkg bison; add_pkg flex
+            need_setup_deps=true
+            need_llvm_brew=true
+            need_rust_nightly=true
+          fi
+          if [ "$HIT_VENUS_64" != "true" ] || [ "$HIT_VENUS_64E" != "true" ]; then
+            add_pkg glslang
+          fi
+
+          {
+            echo "need_llvm_arm64e=$need_llvm_arm64e"
+            echo "need_setup_deps=$need_setup_deps"
+            echo "need_llvm_brew=$need_llvm_brew"
+            echo "need_unlink_spirv=$need_unlink_spirv"
+            echo "need_rust_stable=$need_rust_stable"
+            echo "need_rust_nightly=$need_rust_nightly"
+            echo "brew_pkgs=${brew_pkgs[*]:-}"
+            echo "sources=${sources[*]:-}"
+          } | tee -a "$GITHUB_OUTPUT"
+
+          label() { [ "$1" = "true" ] && echo "hit" || echo "miss"; }
+          llvm_status="not needed"
+          if [ "$HIT_LVP_64E" != "true" ] || [ "$REF" = "refs/heads/main" ]; then
+            llvm_status=$(label "$HIT_LLVM_64E")
+          fi
+          {
+            echo "### metal-plugin component caches"
+            echo "| component | arm64 | arm64e |"
+            echo "|---|---|---|"
+            echo "| Vulkan loader | $(label "$HIT_VK_64") | $(label "$HIT_VK_64E") |"
+            echo "| lavapipe | $(label "$HIT_LVP_64") | $(label "$HIT_LVP_64E") |"
+            echo "| LLVM | Homebrew | $llvm_status |"
+            echo "| metal2vulkan | $(label "$HIT_M2V_64") | $(label "$HIT_M2V_64E") |"
+            echo "| Venus | $(label "$HIT_VENUS_64") | $(label "$HIT_VENUS_64E") |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Tools (Homebrew, Rust — only what missed cache)
+        if: >-
+          steps.plan.outputs.brew_pkgs != '' ||
+          steps.plan.outputs.need_llvm_brew == 'true' ||
+          steps.plan.outputs.need_rust_stable == 'true' ||
+          steps.plan.outputs.need_rust_nightly == 'true'
+        env:
+          BREW_PKGS: ${{ steps.plan.outputs.brew_pkgs }}
+          NEED_LLVM_BREW: ${{ steps.plan.outputs.need_llvm_brew }}
+          NEED_UNLINK_SPIRV: ${{ steps.plan.outputs.need_unlink_spirv }}
+          NEED_RUST_STABLE: ${{ steps.plan.outputs.need_rust_stable }}
+          NEED_RUST_NIGHTLY: ${{ steps.plan.outputs.need_rust_nightly }}
+        run: |
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          if [ -n "$BREW_PKGS" ]; then
+            # shellcheck disable=SC2086
+            brew install $BREW_PKGS
+          fi
+          if [ "$NEED_LLVM_BREW" = "true" ]; then
+            brew install llvm@22 || brew install llvm
+            [ -e /opt/homebrew/opt/llvm@22 ] || ln -s "$(brew --prefix llvm)" /opt/homebrew/opt/llvm@22
+            /opt/homebrew/opt/llvm@22/bin/llvm-config --version
+          fi
+          if [ "$NEED_UNLINK_SPIRV" = "true" ]; then
+            # Mesa must not find SPIRV-Tools (from glslang): the bundle would depend on Homebrew's dylib
+            brew unlink spirv-tools || true
+          fi
+          if [ "$NEED_RUST_STABLE" = "true" ]; then
+            rustup toolchain install 1.100.0 --profile minimal
+          fi
+          if [ "$NEED_RUST_NIGHTLY" = "true" ]; then
+            rustup toolchain install nightly-2026-11-03-aarch64-apple-darwin --profile minimal --component rust-src
+          fi
+
+      - name: Sources (only what missed cache)
+        if: steps.plan.outputs.sources != ''
+        env:
+          SOURCES: ${{ steps.plan.outputs.sources }}
+        run: |
+          # shellcheck disable=SC2086
+          scripts/fetch-sources.sh $SOURCES
+      - name: Python, bison, flex and the Vulkan headers under build/
+        if: steps.plan.outputs.need_setup_deps == 'true'
+        run: scripts/setup-deps.sh
+
+      - name: Vulkan loader (arm64)
+        if: steps.vkloader_arm64.outputs.cache-hit != 'true'
+        run: ARCHS=arm64 scripts/build-vkloader-arm64e.sh
+      - name: Vulkan loader (arm64e)
+        if: steps.vkloader_arm64e.outputs.cache-hit != 'true'
+        run: ARCHS=arm64e scripts/build-vkloader-arm64e.sh
+
+      - name: lavapipe (arm64)
+        if: steps.lavapipe_arm64.outputs.cache-hit != 'true'
+        run: scripts/build-lavapipe.sh
+      - name: metal2vulkan bridge (arm64)
+        if: steps.m2v_arm64.outputs.cache-hit != 'true'
+        run: |
+          find src/xnu-m2v-bridge/src src/metal2vulkan/crates -name '*.rs' -exec touch {} +
+          scripts/build-m2v.sh
+
       - name: LLVM for arm64e
-        if: steps.llvm.outputs.cache-hit != 'true'
+        if: steps.plan.outputs.need_llvm_arm64e == 'true'
         run: |
           scripts/build-llvm-arm64e.sh
           rm -rf build/llvm-arm64e
       - name: lavapipe (arm64e)
+        if: steps.lavapipe_arm64e.outputs.cache-hit != 'true'
         run: scripts/build-lavapipe-arm64e.sh
       - name: metal2vulkan bridge (arm64e)
-        run: scripts/build-m2v-arm64e.sh
-      - name: Venus driver (arm64, arm64e)
+        if: steps.m2v_arm64e.outputs.cache-hit != 'true'
         run: |
-          W="$PWD/build/venus-darwin" bash ../venus/build-darwin.sh
+          find src/xnu-m2v-bridge/src src/metal2vulkan/crates -name '*.rs' -exec touch {} +
+          scripts/build-m2v-arm64e.sh
+
+      - name: Venus driver (missed archs)
+        if: steps.venus_arm64.outputs.cache-hit != 'true' || steps.venus_arm64e.outputs.cache-hit != 'true'
+        env:
+          HIT_VENUS_64: ${{ steps.venus_arm64.outputs.cache-hit }}
+          HIT_VENUS_64E: ${{ steps.venus_arm64e.outputs.cache-hit }}
+        run: |
+          archs=()
+          [ "$HIT_VENUS_64" != "true" ] && archs+=(arm64)
+          [ "$HIT_VENUS_64E" != "true" ] && archs+=(arm64e)
+          mkdir -p build/venus-darwin
+          if [ -f build/mesa-26.3.1.tar.xz ] && [ ! -f build/venus-darwin/mesa-26.3.1.tar.xz ]; then
+            ln -sf "$PWD/build/mesa-26.3.1.tar.xz" build/venus-darwin/mesa-26.3.1.tar.xz
+          fi
+          ARCHS="${archs[*]}" W="$PWD/build/venus-darwin" bash ../venus/build-darwin.sh
+      - name: Assemble Venus universal dylib
+        run: |
+          mkdir -p build/venus-darwin/out/lib
+          lipo -create \
+            build/venus-darwin/out-arm64/lib/libvulkan_virtio.dylib \
+            build/venus-darwin/out-arm64e/lib/libvulkan_virtio.dylib \
+            -output build/venus-darwin/out/lib/libvulkan_virtio.dylib
           echo "VENUS_DYLIB=$PWD/build/venus-darwin/out/lib/libvulkan_virtio.dylib" >> "$GITHUB_ENV"
+
       - name: Bundle
         run: |
           scripts/build-bundle-universal.sh

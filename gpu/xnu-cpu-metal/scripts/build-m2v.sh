@@ -16,6 +16,7 @@ install_name_tool -id "@rpath/libxnu_m2v.dylib" "$DIST_DIR/lib/libxnu_m2v.dylib"
 codesign -s - --force "$DIST_DIR/lib/libxnu_m2v.dylib" 2>/dev/null || true
 
 # Also stage libvulkan.1.dylib beside libvulkan_lvp.dylib for self-contained distribution
+mkdir -p "$ROOT/dist/lavapipe/lib"
 cp -f "$ROOT/build/vk-deps/vulkan-loader/1.4.363.0/lib/libvulkan.1.4.363.dylib" "$ROOT/dist/lavapipe/lib/libvulkan.1.dylib"
 chmod u+w "$ROOT/dist/lavapipe/lib/libvulkan.1.dylib"
 install_name_tool -id "@rpath/libvulkan.1.dylib" "$ROOT/dist/lavapipe/lib/libvulkan.1.dylib"
