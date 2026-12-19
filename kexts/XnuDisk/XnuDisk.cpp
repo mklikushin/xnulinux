@@ -226,8 +226,11 @@ long XnuDisk::runAsyncOp(unsigned int op, void *buf, unsigned long len, unsigned
         IOLockUnlock(fWaitLock);
         long res = 0;
         long err = linux64_disk_complete(slot, buf, len, &res);
-        if (err != kLinuxEagain)
+        if (err != kLinuxEagain) {
+            // The worker signals DONE, but only this reap makes a slot available.
+            diskEvent(this);
             return err == 0 ? res : err;
+        }
         IOLockLock(fWaitLock);
         if (fDoneGen == gen)
             IOLockSleep(fWaitLock, &fWaitEvent, THREAD_UNINT);
