@@ -9,21 +9,30 @@ writes the rows, then the mode's width and height.
 """
 import struct, sys, zlib
 
-src, out = sys.argv[1], sys.argv[2]
-for _ in range(100):
-    d = open(src, 'rb').read()
-    if len(d) < 16:
-        sys.exit(f'{src}: {len(d)} bytes, no frame')
-    seq, w, h = struct.unpack('<QII', d[-16:])
-    if not w or not h or w * h * 4 > len(d) - 16:
-        sys.exit(f'{src}: no frame of {w} x {h} in {len(d)} bytes')
-    with open(src, 'rb') as f:
-        f.seek(len(d) - 16)
-        after = f.read(8)
-    if not seq & 1 and after == d[-16:-8]:
-        break
-else:
-    sys.exit(f'{src}: no whole frame in 100 reads')
+def read_frame(f):
+    end = f.seek(0, 2)
+    if end < 16:
+        sys.exit("no frame trailer")
+    for _ in range(100):
+        f.seek(end - 16)
+        before = f.read(16)
+        if len(before) != 16:
+            continue
+        seq, w, h = struct.unpack('<QII', before)
+        size = w * h * 4
+        if not seq or seq & 1 or not 0 < size <= end - 16:
+            continue
+        f.seek(0)
+        pixels = f.read(size)
+        f.seek(end - 16)
+        if len(pixels) == size and f.read(16) == before:
+            return pixels, w, h
+    sys.exit("no complete frame in 100 reads")
+
+
+src, out = sys.argv[1:]
+with open(src, 'rb', buffering=0) as dump:
+    d, w, h = read_frame(dump)
 rows = bytearray()
 for y in range(h):
     row = d[y * w * 4:(y + 1) * w * 4]

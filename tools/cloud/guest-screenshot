@@ -8,8 +8,7 @@
 . "$(dirname "$0")/lib.sh"
 [ "${1:-}" = --help ] || [ "${1:-}" = -h ] && { show_help; exit 0; }
 [ $# -eq 1 ] || usage_error "usage: guest-screenshot OUT.png"
-w=${GUEST_SCREEN%x*}; h=${GUEST_SCREEN#*x}
-vm_ssh "cd ~/'$VM_REPO' && python3 tools/hosted/fb2png.py \"\${FB_DUMP:-/var/tmp/xnu-fb.raw}\" $w $h /var/tmp/xnu-fb.png >/dev/null" \
+vm_ssh "cd ~/'$VM_REPO' && python3 tools/hosted/fb2png.py \"\${FB_DUMP:-/var/tmp/xnu-fb.raw}\" /var/tmp/xnu-fb.png >/dev/null" \
   || die "could not convert the framebuffer on the VM (is the hosted system running? is VM_REPO right?)"
 vm_scp VM:/var/tmp/xnu-fb.png "$1" || die "could not copy the screenshot"
 echo "$1: $(wc -c < "$1") bytes"
