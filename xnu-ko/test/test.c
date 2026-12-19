@@ -404,8 +404,8 @@ long xnu_world_call(unsigned long fn, unsigned long arg)
 	return xnu_hook(LINUX64_CALL_HALT, 0, 0);
 }
 long xnu_world_call_el0(unsigned long fn, unsigned long arg) { return xnu_world_call(fn, arg); }
-void xnu_world_upcall(void) {}
-void xnu_world_upcall_el0(void) {}
+void xnu_world_upcall(unsigned long call, unsigned long a1, unsigned long a2) { xnu_hook_body(0, call, a1, a2); }
+void xnu_world_upcall_el0(unsigned long call, unsigned long a1, unsigned long a2) {}
 void xnu_world_fault_abort(void) {}
 void xnu_fault_tramp(void) {}
 
@@ -2156,6 +2156,13 @@ static int c_sparse_populate_release_and_cleanup(void)
 	u64_t hpa1 = sparse_x2h[idx];
 	CK(hpa1 != 0 && sparse_h2x[(hpa1 >> 21) - sp_hpa_base_chunk] == idx, "x2h/h2x mismatch after populate");
 	CK(fake_l2[(sp_pm_va + ((u64_t)idx << 21) >> 21) & 511] == (hpa1 | sp_pm_l2_attrs), "physmap L2 not updated");
+	/* Retry a sparse fault with an already populated chunk and a poisoned frame. */
+	unsigned long frame[32] = { 0 };
+	xnu_deferred_cpu[0].far = sp_pm_va + ((u64_t)idx << 21);
+	xnu_deferred_cpu[0].esr = (0x25UL << 26) | 6;
+	xnu_deferred_cpu[0].pc = 0x1234;
+	xnu_deferred_cpu[0].pstate = 0x3c5;
+	CK(xnu_fault_deferred(frame) == 0x1234 && frame[31] == 0x3c5, "sparse retry lost PC or SPSR");
 	/* Idempotent re-populate */
 	err = -1;
 	CK(xnu_hook_body(0, LINUX64_CALL_MEM_POPULATE, (unsigned long)xpa, (unsigned long)&err) == 0 && err == 0, "idempotent populate failed");
