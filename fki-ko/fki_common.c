@@ -320,9 +320,14 @@ void fki_idle_until(fki_u64 counter_deadline, fki_u64 max_ns, const volatile uns
 		fki_linux_runs(fki_yield_body, NULL);
 		return;
 	}
-	ns = div64_u64((counter_deadline - now) * 1000000ULL, freq) * 1000ULL;
-	if (ns > max_ns)
-		ns = max_ns;
+	/* CNTFRQ is 32 bits, so the fractional second product fits in u64. */
+	{
+		u64 rem, sec = div64_u64_rem(counter_deadline - now, freq, &rem);
+		u64 limit = min_t(u64, max_ns, KTIME_MAX);
+
+		ns = sec > div64_u64(limit, NSEC_PER_SEC) ? limit :
+			min_t(u64, limit, sec * NSEC_PER_SEC + div64_u64(rem * NSEC_PER_SEC, freq));
+	}
 	a.ns = ns;
 	a.wake = wake;
 	fki_linux_runs(fki_idle_body, &a);
@@ -344,8 +349,9 @@ static atomic_t fki_kick_claimed[NR_CPUS];
 static void fki_kick_fn(void *unused) { atomic_set_release(&fki_kick_claimed[smp_processor_id()], 0); }
 static DEFINE_PER_CPU(call_single_data_t, fki_kick_csd);
 
-void fki_kick_cpu(int cpu)
+static void fki_kick_body(void *arg)
 {
+	int cpu = *(int *)arg;
 	struct task_struct *t;
 
 	cpu = fki_cpu_map(cpu);
@@ -360,6 +366,13 @@ void fki_kick_cpu(int cpu)
 		if (smp_call_function_single_async(cpu, per_cpu_ptr(&fki_kick_csd, cpu)))
 			atomic_set_release(&fki_kick_claimed[cpu], 0);
 	}
+}
+
+void fki_kick_cpu(int cpu)
+{
+	preempt_disable();
+	fki_arch_linux_runs(fki_kick_body, &cpu);
+	preempt_enable();
 }
 EXPORT_SYMBOL(fki_kick_cpu);
 
@@ -524,7 +537,7 @@ long fki_net_recv(void *buf, unsigned long len)
 {
 	struct fki_net_io io = { .out = buf, .len = len };
 
-	fki_linux_runs(fki_net_recv_body, &io);
+	fki_arch_linux_runs(fki_net_recv_body, &io);
 	return io.result;
 }
 EXPORT_SYMBOL(fki_net_recv);
@@ -584,7 +597,7 @@ long fki_net_recv_batch(void *buf, unsigned long len)
 {
 	struct fki_net_io io = { .out = buf, .len = len };
 
-	fki_linux_runs(fki_net_recv_batch_body, &io);
+	fki_arch_linux_runs(fki_net_recv_batch_body, &io);
 	return io.result;
 }
 EXPORT_SYMBOL(fki_net_recv_batch);
