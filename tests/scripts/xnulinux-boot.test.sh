@@ -276,7 +276,8 @@ check '... and skips drop_caches and compact_memory' \
   [ ! -e "$R/proc/sys/vm/drop_caches" -a ! -e "$R/proc/sys/vm/compact_memory" ]
 boot stop
 host
-boot; s=$?
+UNATTENDED=1 boot; s=$?
+check 'unattended profile disables periodic dumps' has fb_dump_ms=0
 check 'default SPARSE_MEM=0 omits sparse_mem=1 and runs drop_caches/compact_memory' \
   [ $s = 0 -a "$(grep -c '^insmod xnu-ko/xnu.ko .*sparse_mem=' "$T/calls")" = 0 -a -e "$R/proc/sys/vm/drop_caches" -a -e "$R/proc/sys/vm/compact_memory" ]
 boot stop

@@ -1215,3 +1215,10 @@ notes pointed at several of the tuning steps), and [metal2vulkan](https://github
 [Mesa](https://mesa3d.org)'s lavapipe, which draw the desktop.
 
 macOS is a trademark of Apple Inc. This work is not affiliated with or endorsed by Apple.
+
+## Unattended CI boots
+
+Set `UNATTENDED=1` in `/etc/xnulinux.conf` for a runner without a viewer.
+The launcher passes `fb_dump_ms=0` through `XNU_ARGS`. Aqua still has a display,
+but file screenshots and file streaming need an interactive boot. Omit the
+setting to keep the normal periodic dumps.
