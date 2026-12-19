@@ -1353,10 +1353,8 @@ static noinline int xnu_sparse_physmap_fault(unsigned long far)
 {
 	long long err = -38;
 	u64_t xpa = sp_pm_pa + ((far - sp_pm_va) & ~LINUX64_SPARSE_CHUNK_MASK);
-	void (*upcall)(unsigned long, unsigned long, unsigned long) =
-		(void (*)(unsigned long, unsigned long, unsigned long))(void *)xnu_world_upcall;
 
-	upcall(LINUX64_CALL_MEM_POPULATE, (unsigned long)xpa, (unsigned long)&err);
+	xnu_world_upcall(LINUX64_CALL_MEM_POPULATE, (unsigned long)xpa, (unsigned long)&err);
 	if (err == 0) {
 		mem_physmap_faults++;
 		if (sparse_hdr)
@@ -1373,6 +1371,7 @@ unsigned long xnu_fault_deferred(unsigned long *frame)
 	if (c0 < 0 || c0 >= XNU_MAX_CPUS)
 		return (unsigned long)xnu_world_fault_abort;
 	unsigned long far = xnu_deferred_cpu[c0].far, esr = xnu_deferred_cpu[c0].esr, pc = xnu_deferred_cpu[c0].pc;
+	frame[31] = xnu_deferred_cpu[c0].pstate;	/* the SPSR the trampoline returns with */
 	/* Scheme B: transparent demand-population for unmapped 2 MiB physmap L2 translation faults */
 	if (sparse_mem && sp_pm_len && far >= sp_pm_va && far < sp_pm_end &&
 	    ((esr >> 26) & 0x3f) == 0x25 && (esr & 0x3f) == 0x06) {
@@ -1386,7 +1385,6 @@ unsigned long xnu_fault_deferred(unsigned long *frame)
 	repeats_cpu[c0] = repeats;
 	last_far_cpu[c0] = far;
 
-	frame[31] = xnu_deferred_cpu[c0].pstate;	/* the SPSR the trampoline returns with */
 	/*
 	 * The same address faulting again is normal (libmalloc's MADV_FREE_REUSABLE clears a page's referenced and
 	 * modified state, so each reuse takes one fault). Only report it, rarely, when it looks endless.
@@ -1415,7 +1413,7 @@ unsigned long xnu_fault_deferred(unsigned long *frame)
 		}
 		/* a fault loop runs with interrupts masked: let Linux take its interrupts now and then (RCU, network) */
 		if ((repeats & 63) == 63)
-			((void (*)(unsigned long, unsigned long, unsigned long))xnu_world_upcall)(LINUX64_CALL_PREEMPTED, 0, 0);
+			xnu_world_upcall(LINUX64_CALL_PREEMPTED, 0, 0);
 		return pc;
 	}
 	/* inside copyin/copyout: the routine's recovery path returns EFAULT to its caller, as XNU's own abort handler does */
