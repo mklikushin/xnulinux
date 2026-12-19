@@ -1041,16 +1041,17 @@ struct fki_file_discard_args {
 	int ret;
 };
 
-static int fki_file_discard_body(void *file, fki_u64 off, unsigned long len)
+int fki_file_discard_host(void *file, fki_u64 off, unsigned long len)
 {
 	struct file *f = file;
-	struct inode *inode = file_inode(f);
+	struct inode *inode;
 	int ret;
 
+	if (!f || !(f->f_mode & FMODE_WRITE))
+		return -EBADF;
 	if (!len)
 		return 0;
-	local_irq_enable();
-	preempt_enable();
+	inode = file_inode(f);
 	if (S_ISBLK(inode->i_mode)) {
 #ifdef CONFIG_BLOCK
 		if ((off | len) & ((1ULL << SECTOR_SHIFT) - 1)) {
@@ -1075,16 +1076,19 @@ static int fki_file_discard_body(void *file, fki_u64 off, unsigned long len)
 	} else {
 		ret = -EOPNOTSUPP;
 	}
-	preempt_disable();
-	local_irq_disable();
 	return ret;
 }
+EXPORT_SYMBOL(fki_file_discard_host);
 
 static void fki_file_discard_thunk(void *p)
 {
 	struct fki_file_discard_args *a = p;
 
-	a->ret = fki_file_discard_body(a->file, a->off, a->len);
+	local_irq_enable();
+	preempt_enable();
+	a->ret = fki_file_discard_host(a->file, a->off, a->len);
+	preempt_disable();
+	local_irq_disable();
 }
 
 int fki_file_discard(void *file, fki_u64 off, unsigned long len)

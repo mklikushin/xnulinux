@@ -152,6 +152,7 @@ long fki_file_sync(void *file) { host_syncs++; return host_sync; }
 long fki_file_rw_direct_pages(void *file, void *dio_file, int write, void *xnu_buf,
 			      void * const *linux_pages, unsigned int nr_pages,
 			      unsigned long len, fki_u64 off) { return -9; }
+int fki_file_discard_host(void *file, fki_u64 off, unsigned long len) { return -95; }
 int fki_file_discard(void *file, fki_u64 off, unsigned long len) { return -95; }
 long fki_file_fsync(void *file) { host_syncs++; return host_sync; }
 long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off)
@@ -1274,6 +1275,12 @@ static void disk_async_in_run(void)
 	q = (struct linux64_disk_op){ .slot = rslot, .len = 14, .buf = rbuf, .result = 1 };
 	xnu_hook(LINUX64_CALL_DISK_COMPLETE, (unsigned long)&q, 0);
 	CK(q.result == 14 && !memcmp(rbuf, msg, 14), "async readback: %lld '%.*s'", (long long)q.result, 14, rbuf);
+
+	q = (struct linux64_disk_op){ .op = LINUX64_DISK_OP_DISCARD, .len = 512 * 1024 };
+	xnu_hook(LINUX64_CALL_DISK_SUBMIT, (unsigned long)&q, 0);
+	CK(!q.result && dk_worker_step(), "discard not queued");
+	xnu_hook(LINUX64_CALL_DISK_COMPLETE, (unsigned long)&q, 0);
+	CK(q.result == -95, "discard worker error lost");
 
 	/* Sync success and -EIO propagation. */
 	host_sync = 0; host_syncs = 0;
