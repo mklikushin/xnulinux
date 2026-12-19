@@ -27,19 +27,19 @@ index b5a9791..44f52d0 100644
 +				 * At EL1, service a pending host IRQ or FIQ using one ISR_EL1 read. At EL0, use the
 +				 * original counter interval because ISR_EL1 is privileged.
  				 */
--				static uint64_t linux64_last_kyield[LINUX64_CPU_SLOTS * 8];
+-				static uint64_t linux64_last_kyield[LINUX64_CPU_SLOTS];
 -				uint64_t now = mach_absolute_time();
  				cpu_data_t *cdp = thread->machine.CpuDatap;
  				if (cdp->cpu_int_state == NULL) {
--					if (now - linux64_last_kyield[slot * 8] > 48000) {
-+					static uint64_t linux64_last_kyield[LINUX64_CPU_SLOTS * 8];
+-					if (now - linux64_last_kyield[slot] > 48000) {
++					static uint64_t linux64_last_kyield[LINUX64_CPU_SLOTS];
 +					uint64_t now = linux64_el0 ? mach_absolute_time() : 0;
-+					if (__improbable(linux64_el0 ? now - linux64_last_kyield[slot * 8] > 48000 :
++					if (__improbable(linux64_el0 ? now - linux64_last_kyield[slot] > 48000 :
 +					    (__builtin_arm_rsr64("ISR_EL1") & 0xc0) != 0)) {
  						extern void rtclock_intr(unsigned int);
--						linux64_last_kyield[slot * 8] = now;
+-						linux64_last_kyield[slot] = now;
 +						if (linux64_el0) {
-+							linux64_last_kyield[slot * 8] = now;
++							linux64_last_kyield[slot] = now;
 +						}
  						/*
  						 * Not with preemption off (a spinlock held): Linux may reschedule this CPU's thread
@@ -91,7 +91,7 @@ index 91f6577..ba7ed6a 100644
 + * halves, down to nothing, when a sleep outlasts it; a CPU that is idle for long does not poll.
   */
 +extern unsigned int linux64_idle_polling[LINUX64_CPU_SLOTS * 16];
-+static uint64_t linux64_idle_poll[LINUX64_CPU_SLOTS * 8];	/* each CPU's window, in timebase ticks */
++static uint64_t linux64_idle_poll[LINUX64_CPU_SLOTS];	/* each CPU's window, in timebase ticks */
 +
 +static uint64_t
 +linux64_idle_poll_max(void)
@@ -115,7 +115,7 @@ index 91f6577..ba7ed6a 100644
  	uint64_t now = mach_absolute_time();
  	uint64_t deadline = cpu_data_ptr->rtcPop;
 -	uint64_t ns = 0;	/* a timer already due: no sleep, only let Linux take its interrupts */
-+	uint64_t max = linux64_idle_poll_max(), window = linux64_idle_poll[slot * 8];
++	uint64_t max = linux64_idle_poll_max(), window = linux64_idle_poll[slot];
 +	bool timer = deadline != 0 && deadline != EndOfAllTime;
 +	bool signaled = false;
  
@@ -167,7 +167,7 @@ index 91f6577..ba7ed6a 100644
 +		} else if (ns != 0 && os_atomic_load(&linux64_ipi_pending[slot * LINUX64_IPI_STRIDE], relaxed)) {
 +			window = window == 0 ? max / 8 : window * 2 < max ? window * 2 : max;
 +		}
-+		linux64_idle_poll[slot * 8] = window;
++		linux64_idle_poll[slot] = window;
 +	}
  	cpu_data_ptr->cpu_decrementer = -1;
  	rtclock_intr(FALSE);

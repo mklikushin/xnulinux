@@ -2334,13 +2334,13 @@ index b65f76c..b5a9791 100644
 +				 * interrupts every 2 ms and deliver XNU's timer if it is due, as the IRQ path does; and take an
 +				 * IPI another CPU sent.
 +				 */
-+				static uint64_t linux64_last_kyield[LINUX64_CPU_SLOTS * 8];
++				static uint64_t linux64_last_kyield[LINUX64_CPU_SLOTS];
 +				uint64_t now = mach_absolute_time();
 +				cpu_data_t *cdp = thread->machine.CpuDatap;
 +				if (cdp->cpu_int_state == NULL) {
-+					if (now - linux64_last_kyield[slot * 8] > 48000) {
++					if (now - linux64_last_kyield[slot] > 48000) {
 +						extern void rtclock_intr(unsigned int);
-+						linux64_last_kyield[slot * 8] = now;
++						linux64_last_kyield[slot] = now;
 +						/*
 +						 * Not with preemption off (a spinlock held): Linux may reschedule this CPU's thread
 +						 * away for as long as it likes, and every other CPU spins on the lock until XNU's
@@ -2391,17 +2391,17 @@ index b65f76c..b5a9791 100644
 + * CPU's interrupts (LINUX64_CALL_PREEMPTED). Nothing of XNU's runs here (no IPI, no AST): the spinning code may hold
 + * per-CPU lock state that a context switch would break.
 + */
-+static uint64_t linux64_last_relax[LINUX64_CPU_SLOTS * 8];
++static uint64_t linux64_last_relax[LINUX64_CPU_SLOTS];
 +void
 +linux64_spin_relax(void)
 +{
 +	unsigned int slot = linux64_cpu_slot();
 +	uint64_t now = mach_absolute_time();
 +
-+	if (now - linux64_last_relax[slot * 8] < 24000) {     /* ~1 ms of the 24 MHz timebase */
++	if (now - linux64_last_relax[slot] < 24000) {     /* ~1 ms of the 24 MHz timebase */
 +		return;
 +	}
-+	linux64_last_relax[slot * 8] = now;
++	linux64_last_relax[slot] = now;
 +	linux64_call2(LINUX64_CALL_PREEMPTED, 1, 0);
 +	/*
 +	 * Spinning with XNU's interrupts enabled, a CPU takes another CPU's IPI on hardware (its FIQ): the other may be
