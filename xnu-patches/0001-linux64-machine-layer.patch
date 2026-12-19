@@ -1990,7 +1990,7 @@ index ac1713e..6c10f36 100644
 +unsigned int linux64_host_abi_version;
 +unsigned int linux64_vint[LINUX64_CPU_SLOTS * 16];
 +unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS * LINUX64_IPI_STRIDE];
-+unsigned long linux64_dbg[LINUX64_CPU_SLOTS * LINUX64_NCOUNTERS];
++unsigned long linux64_dbg[LINUX64_DBG_ROWS * LINUX64_NCOUNTERS];
 +
 +void linux64_el0_icache_flush(unsigned long va, unsigned long size);
 +void

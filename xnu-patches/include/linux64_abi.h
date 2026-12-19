@@ -365,6 +365,12 @@ struct linux64_input_event {
 #define LINUX64_CPU_SLOTS 4096
 #define LINUX64_IPI_STRIDE 16 /* unsigned ints per cache line */
 #define LINUX64_STAT_STRIDE 8 /* u64s per class group */
+/*
+ * Rows of linux64_dbg: a CPU counts in row (slot & (LINUX64_DBG_ROWS - 1)), so CPUs that differ in Aff0 and Aff1 have rows
+ * of their own (each 128 bytes, two cache lines); row 0 also holds the fields that are not counts. One row per slot
+ * would add 512 KiB to XNU's __DATA, more than the kernel collection leaves room for. The host adds up every row.
+ */
+#define LINUX64_DBG_ROWS 256
 #define LINUX64_CPU_SLOT(mpidr) \
 	((unsigned)(((mpidr) & 0xf) | (((mpidr) >> 4) & 0xf0) | (((mpidr) >> 8) & 0xf00)))
 static inline __UINT64_TYPE__

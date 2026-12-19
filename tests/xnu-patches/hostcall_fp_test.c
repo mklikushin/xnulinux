@@ -12,7 +12,7 @@
 #include <linux64/linux64.h>
 
 unsigned long linux64_hook;
-unsigned long linux64_dbg[LINUX64_NCOUNTERS];
+unsigned long linux64_dbg[LINUX64_DBG_ROWS * LINUX64_NCOUNTERS];
 unsigned int linux64_el0;
 
 static volatile unsigned long hook_calls;

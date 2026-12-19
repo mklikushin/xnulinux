@@ -3140,8 +3140,8 @@ static unsigned long monitor_count(unsigned index)
 
 	if (index == LINUX64_CTR_EL0_EXC)
 		return xnu_dbg[index];
-	for (int cpu = 0; cpu < cpus; cpu++)
-		total += xnu_dbg[LINUX64_CPU_SLOT(cpu_mpidr[cpu]) * LINUX64_NCOUNTERS + index];
+	for (unsigned row = 0; row < LINUX64_DBG_ROWS; row++)	/* every row: two CPUs may share one */
+		total += xnu_dbg[row * LINUX64_NCOUNTERS + index];
 	return total;
 }
 
@@ -4143,7 +4143,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	}
 	{
 		u64_t a_dbg = macho_sym(&img, "_linux64_dbg");
-		if (a_dbg && ((a_dbg & 7) || !va_in_loaded_segs_prot(&img, a_dbg, LINUX64_CPU_SLOTS * LINUX64_NCOUNTERS * sizeof(unsigned long), 1))) {
+		if (a_dbg && ((a_dbg & 7) || !va_in_loaded_segs_prot(&img, a_dbg, LINUX64_DBG_ROWS * LINUX64_NCOUNTERS * sizeof(unsigned long), 1))) {
 			logs("xnu: ignoring invalid _linux64_dbg symbol");
 			a_dbg = 0;
 		}

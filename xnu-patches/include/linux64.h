@@ -64,7 +64,7 @@ extern unsigned int linux64_host_events;
 /* Host-to-guest network RX interrupt flag (set by xnu.ko on fki_net_xmit; delivered to wake XnuEthernet) */
 extern volatile unsigned int linux64_net_rx_irq;
 /* enum linux64_counter */
-extern unsigned long linux64_dbg[LINUX64_CPU_SLOTS * LINUX64_NCOUNTERS];
+extern unsigned long linux64_dbg[LINUX64_DBG_ROWS * LINUX64_NCOUNTERS];
 
 /*
  * A call into the host (enum linux64_call). The host's answer: 0 to go on.
@@ -127,7 +127,7 @@ linux64_random_uniform(__UINT64_TYPE__ bound)
 static inline void
 linux64_count(enum linux64_counter c)
 {
-	linux64_dbg[linux64_cpu_slot() * LINUX64_NCOUNTERS + c]++;
+	linux64_dbg[(linux64_cpu_slot() & (LINUX64_DBG_ROWS - 1)) * LINUX64_NCOUNTERS + c]++;
 }
 
 /* osfmk/arm/arm_init.c */
