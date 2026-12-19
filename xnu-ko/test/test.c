@@ -112,7 +112,12 @@ void fki_regs_set_reg(void *regs, unsigned int n, unsigned long v) {}
 /* no helper thread runs, no network or host calls in a test; the rest as fki_arm64.c answers for an EL0 host's calls */
 static unsigned int host_woken_mask;
 void *fki_thread_start(int (*fn)(void *), void *arg, int cpu, const char *name) { return (void *)(unsigned long)(cpu + 1); }	/* made, and never run */
-void *fki_thread_start_host(int (*fn)(void *), void *arg, const char *name) { return &held; }
+static unsigned host_disk_threads;
+void *fki_thread_start_host(int (*fn)(void *), void *arg, const char *name)
+{
+	if (!strcmp(name, "xnu-disk")) host_disk_threads++;
+	return &held;
+}
 void fki_thread_stop(void *thread) {}
 static int host_turns;	/* the turns a helper's loop makes when a case runs it itself */
 int fki_thread_should_stop(void) { return host_turns-- <= 0; }
@@ -1317,10 +1322,11 @@ static void disk_async_in_run(void)
 
 	disk_async_bad = bad;
 }
-static int disk_async_after(void) { return disk_async_bad; }
+static int disk_async_after(void) { return disk_async_bad || host_disk_threads != DISK_ASYNC_WORKERS; }
 static int c_disk_async(void)
 {
 	small(); host_files = 1; disk = "/var/tmp/disk.img"; in_run = disk_async_in_run;
+	host_cpus = cpus = 1;
 	return insmod(0, disk_async_after);
 }
 static int disk_async_none_check(void)

@@ -1690,8 +1690,7 @@ static int dk_worker_fn(void *arg)
 static void dk_workers_start(void)
 {
 	int ncpus = fki_num_cpus();
-	int host_base = cpus < ncpus ? cpus : ncpus - 1;
-	int host_span = cpus < ncpus ? ncpus - cpus : 1;
+	int host_span = ncpus - cpus;
 
 	dk_work_pending = 0;
 	for (unsigned i = 0; i < DISK_ASYNC_SLOTS; i++)
@@ -1700,8 +1699,9 @@ static void dk_workers_start(void)
 	if (!dk_file)
 		return;
 	for (int w = 0; w < DISK_ASYNC_WORKERS; w++) {
-		int cpu = host_base + (w % host_span);
-		void *t = fki_thread_start(dk_worker_fn, 0, cpu, "xnu-disk");
+		void *t = host_span > 0 ?
+			fki_thread_start(dk_worker_fn, 0, cpus + w % host_span, "xnu-disk") :
+			fki_thread_start_host(dk_worker_fn, 0, "xnu-disk");
 		if (t)
 			dk_workers[dk_worker_count++] = t;
 	}
@@ -4130,13 +4130,13 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		}
 	}
 	{	/* the helpers run where XNU does not: a CPU running XNU lets Linux in only at XNU's calls into the host */
-		int host_cpu = cpus < fki_num_cpus() ? cpus : fki_num_cpus() - 1;
-		if (monitor_cpu == -2)
-			monitor_cpu = host_cpu;
-		if (xnu_dbg && monitor_cpu >= 0)
-			monitor = fki_thread_start(monitor_fn, 0, monitor_cpu, "xnu-monitor");
+		int host_cpu = monitor_cpu >= 0 ? monitor_cpu : (cpus < fki_num_cpus() ? cpus : -1);
+		if (xnu_dbg && monitor_cpu != -1)
+			monitor = host_cpu < 0 ? fki_thread_start_host(monitor_fn, 0, "xnu-monitor") :
+				fki_thread_start(monitor_fn, 0, host_cpu, "xnu-monitor");
 		if (xnu_fb_ready() && fb_dump && fb_dump[0] && fb_dump_ms > 0)
-			fb_thread = fki_thread_start(fb_fn, 0, monitor_cpu >= 0 ? monitor_cpu : host_cpu, "xnu-fb");
+			fb_thread = host_cpu < 0 ? fki_thread_start_host(fb_fn, 0, "xnu-fb") :
+				fki_thread_start(fb_fn, 0, host_cpu, "xnu-fb");
 		if (!sparse_mem)
 			xnu_fb_register();
 		if (sparse_mem && sparse_active)
