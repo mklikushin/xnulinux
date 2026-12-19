@@ -641,35 +641,41 @@ static bool xcmIOSurfacePlaneLayout(IOSurfaceRef surf, NSUInteger plane, NSUInte
         if (!_iosurface || !_handle) return;
         uint32_t seed = IOSurfaceGetSeed(_iosurface);
         if (_iosurfaceSyncedIn && seed == _iosurfaceSeed) return;
+        _iosurfaceSyncedIn = NO;
         if (IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
+            bool uploaded = false;
             if (_iosurfaceIsYCbCrBacking && _buffer && _buffer->_handle) {
                 void *src = IOSurfaceGetBaseAddress(_iosurface);
                 size_t allocSz = IOSurfaceGetAllocSize(_iosurface);
                 void *dst = xm2v_buffer_contents(_buffer->_handle);
                 size_t copySz = allocSz < (size_t)_buffer->_length ? allocSz : (size_t)_buffer->_length;
-                if (src && dst && copySz > 0) memcpy(dst, src, copySz);
+                if (src && dst && copySz > 0) { memcpy(dst, src, copySz); uploaded = true; }
             } else {
                 void *base = nullptr;
                 size_t bpr = 0;
                 if (xcmIOSurfacePlaneLayout(_iosurface, _iosurfacePlane, _width, _height, _pixelFormat, &base, &bpr)) {
                     std::lock_guard<std::mutex> copy(xcmIOSurfaceCopyLock(_iosurface));
-                    xm2v_texture_replace_region(_handle, 0, 0, 0, _width, _height, 1, 0, 0, base, bpr, 0);
+                    uploaded = xm2v_texture_replace_region(_handle, 0, 0, 0, _width, _height, 1, 0, 0, base, bpr, 0);
                 }
             }
             IOSurfaceUnlock(_iosurface, kIOSurfaceLockReadOnly, nullptr);
-            _iosurfaceSeed = seed;
-            _iosurfaceSyncedIn = YES;
+            if (uploaded) {
+                _iosurfaceSeed = seed;
+                _iosurfaceSyncedIn = YES;
+            }
         }
+        if (!_iosurfaceSyncedIn) NSLog(@"XnuCpuMetal: IOSurface import failed");
     }
 }
 - (void)syncToIOSurface {
     @synchronized(self) {
         if (!_iosurface || !_handle || _iosurfaceInPlace) return;
+        _iosurfaceSyncedIn = NO;
         if (IOSurfaceLock(_iosurface, 0, nullptr) == kIOReturnSuccess) {
+            bool ok = false;
             void *base = nullptr;
             size_t bpr = 0;
             if (xcmIOSurfacePlaneLayout(_iosurface, _iosurfacePlane, _width, _height, _pixelFormat, &base, &bpr)) {
-                bool ok;
                 {
                     std::lock_guard<std::mutex> copy(xcmIOSurfaceCopyLock(_iosurface));
                     ok = xm2v_texture_get_bytes(_handle, base, bpr, 0, 0, 0, 0, _width, _height, 1, 0, 0);
@@ -696,8 +702,10 @@ static bool xcmIOSurfacePlaneLayout(IOSurfaceRef surf, NSUInteger plane, NSUInte
                 }
             }
             IOSurfaceUnlock(_iosurface, 0, nullptr);
-            _iosurfaceSeed = IOSurfaceGetSeed(_iosurface);
-            _iosurfaceSyncedIn = YES;
+            if (ok) {
+                _iosurfaceSeed = IOSurfaceGetSeed(_iosurface);
+                _iosurfaceSyncedIn = YES;
+            }
         }
     }
 }
@@ -810,11 +818,18 @@ static bool xcmIsLinearDirectCopyFormat(MTLPixelFormat fmt) {
         bool full2D = (region.origin.x == 0 && region.origin.y == 0 && region.origin.z == 0 &&
                        region.size.width == _width && region.size.height == _height && region.size.depth == 1);
         // Partial writes only need existing IOSurface contents if the texture has not yet been synced in.
-        if (isSurfaceBase && !full2D) [self syncFromIOSurfaceIfNeeded];
-        xm2v_texture_replace_region(_handle,
+        if (isSurfaceBase && !full2D) {
+            [self syncFromIOSurfaceIfNeeded];
+            if (!_iosurfaceInPlace && !_iosurfaceSyncedIn && !xcmIOSurfaceWriterThrough(_iosurface, self)) return;
+        }
+        if (!xm2v_texture_replace_region(_handle,
             region.origin.x, region.origin.y, region.origin.z,
             region.size.width, region.size.height, region.size.depth,
-            level, slice, pixelBytes, bytesPerRow, bytesPerImage);
+            level, slice, pixelBytes, bytesPerRow, bytesPerImage)) {
+            @synchronized(self) { _iosurfaceSyncedIn = NO; }
+            NSLog(@"XnuCpuMetal: texture replacement failed");
+            return;
+        }
         if (isSurfaceBase) {
             bool copiedDirect = false;
             if (pixelBytes && !_iosurfaceIsYCbCrBacking && xcmIsLinearDirectCopyFormat(_pixelFormat) &&
