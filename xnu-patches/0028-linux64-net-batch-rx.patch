@@ -129,7 +129,7 @@ index 0867654..6c31f0a 100644
 -		while (!os_atomic_load(&linux64_ipi_pending[slot], relaxed) &&
 -		    (linux64_el0 || !(__builtin_arm_rsr64("ISR_EL1") & 0xc0)) &&
 +		while (!os_atomic_load(&linux64_ipi_pending[slot], relaxed) &&
-+		    !os_atomic_load(&linux64_net_rx_irq, relaxed) &&
++		    (cpu_data_ptr->cpu_number != 0 || !os_atomic_load(&linux64_net_rx_irq, relaxed)) &&
 +		    (linux64_el0 || !(__builtin_arm_rsr64("ISR_EL1") & 0xc0)) &&
  		    (now = mach_absolute_time()) < end) {
  			__builtin_arm_yield();
@@ -137,7 +137,7 @@ index 0867654..6c31f0a 100644
  		os_atomic_store(&linux64_idle_polling[slot], 0, seq_cst);
  		os_atomic_thread_fence(seq_cst);	/* the flag before the pending word: pairs with linux64_cpu_signal */
 -		signaled = os_atomic_load(&linux64_ipi_pending[slot], seq_cst) != 0;
-+		signaled = os_atomic_load(&linux64_ipi_pending[slot], seq_cst) != 0 || os_atomic_load(&linux64_net_rx_irq, seq_cst) != 0;
++		signaled = os_atomic_load(&linux64_ipi_pending[slot], seq_cst) != 0 || (cpu_data_ptr->cpu_number == 0 && os_atomic_load(&linux64_net_rx_irq, seq_cst) != 0);
  	}
  	if (!signaled) {
  		uint64_t ns = 0;	/* a timer already due: no sleep, only let Linux take its interrupts */
@@ -145,7 +145,7 @@ index 0867654..6c31f0a 100644
  	cpu_data_ptr->cpu_decrementer = -1;
  	rtclock_intr(FALSE);
  	linux64_ipi_take();		/* what ended the wait early, if it was another CPU */
-+	if (__improbable(os_atomic_load(&linux64_net_rx_irq, relaxed))) {
++	if (cpu_data_ptr->cpu_number == 0 && __improbable(os_atomic_load(&linux64_net_rx_irq, relaxed))) {
 +		linux64_net_deliver_irq();
 +	}
  	ClearIdlePop(TRUE);
