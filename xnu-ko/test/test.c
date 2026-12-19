@@ -168,9 +168,12 @@ long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off)
 	return (long)len;
 }
 static unsigned char *host_out; static unsigned long host_out_len;	/* what was written to a host file, when a case keeps it */
+static int fail_write, short_pixels;
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off)
 {
 	if (host_out) {
+		if (fail_write && !--fail_write) return 0;
+		if (short_pixels && len > 4096) len = 4096;
 		if (off > host_out_len || len > host_out_len - off) return -9;
 		memcpy(host_out + off, buf, len);
 		return (long)len;
@@ -1694,7 +1697,17 @@ static int dumped(void)
 
 	host_out_len = ROOM + 16; host_out = calloc(1, host_out_len);
 	for (unsigned k = 0; k < ROOM / 4; k++) px[k] = k * 2654435761u;
+	for (int i = 1; i <= 3; i++) {
+		fail_write = i;
+		host_turns = 1;
+		CK(fb_fn(0) < 0, "ignored write failure %d", i);
+		memcpy(&tail, host_out + ROOM, 16);
+		CK(!tail.seq || (tail.seq & 1), "published partial dump");
+	}
+	short_pixels = 1;
+	memset(host_out, 0, ROOM);
 	host_turns = 1; fb_fn(0);
+	short_pixels = 0;
 	memcpy(&tail, host_out + ROOM, 16);
 	CK(tail.seq == 2 && tail.w == 640 && tail.h == 480 && !memcmp(host_out, px, 640 * 480 * 4) && !host_out[640 * 480 * 4],
 	    "the dump's tail is %llu, %u x %u, or its rows are not the 640 x 480 mode's alone", X(tail.seq), tail.w, tail.h);
