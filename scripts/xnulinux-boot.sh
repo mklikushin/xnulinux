@@ -69,9 +69,10 @@ MAC_CONF=${MAC_CONF:-/var/tmp/mac.conf}	# the disk's UUIDs: mk-macvm-disk.sh's, 
 # --disk is said for this start: it is the disk whatever a configuration file or the environment has for DISK
 DISK=${DISK_ARG:-${DISK:-/var/tmp/mac.img}}; RAM_MB=${RAM_MB:-7900}; GPU=${GPU:-auto}; CPUS=${CPUS:-1}
 if [ "${UNATTENDED:-0}" = 1 ]; then
-  XNU_ARGS="${XNU_ARGS:-} fb_dump_ms=0"
+  XNU_ARGS="${XNU_ARGS:-} fb_dump_ms=0 disk_discard=0"
+  INPUT_IN=${INPUT_IN-}
 fi
-INPUT_IN=${INPUT_IN:-/var/tmp/xnu-input}; FB_DUMP=${FB_DUMP:-/var/tmp/xnu-fb.raw}
+INPUT_IN=${INPUT_IN-/var/tmp/xnu-input}; FB_DUMP=${FB_DUMP:-/var/tmp/xnu-fb.raw}
 KEYSTORE=${KEYSTORE:-/var/tmp/xnu-keystore.bin}; TRUSTCACHE=${TRUSTCACHE-xnu/trustcache-mac.bin}; IMAGE=${IMAGE:-xnu/kc.bin}
 BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10}
 : "${ROOT_UUID:?no ROOT_UUID (/var/tmp/mac.conf from mk-macvm-disk.sh)}" "${BOOT_UUID:?no BOOT_UUID}"
@@ -120,11 +121,11 @@ if [ -z "$FKI_BUILTIN" ]; then
 fi
 [ "$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null)" != 0 ] ||
   echo "fki has no carve-out (scripts/vm-install-fki-service.sh): the allocation from CMA may fail" >&2
-bash scripts/vm-net-up.sh
 
 # the hosted system's files on the host: the input queue, the framebuffer xnu.ko writes, the keystore (its console's
 # input is no file: what is written to /dev/xnu-chan0, fki's channel 0, while it runs)
-: > "$INPUT_IN"; : > "$FB_DUMP"
+if [ -n "$INPUT_IN" ]; then : >"$INPUT_IN"; fi
+: >"$FB_DUMP"
 rm -f "$KEYSTORE"; truncate -s 1M "$KEYSTORE"	# fresh each boot, as the disk was made (persisting it: production.md)
 # XNU's DRAM is one physically contiguous block (GBs, from CMA): free the page cache and compact first. Right after the VM
 # boots the allocation can still fail with the area free (a page in the way not yet migratable): wait and try again,
@@ -149,6 +150,7 @@ print(','.join(reversed([h[max(i - 8, 0):i] for i in range(len(h), 0, -8)])))")
   for f in /proc/irq/*/smp_affinity; do echo "$MASK" | sudo tee "$f" >/dev/null 2>&1 || true; done
   HOSTCPUS=$(python3 -c "print(','.join(str(c) for c in range($NCPU) if 0x${MASK//,/} >> c & 1))")
 fi
+HOSTCPUS=$HOSTCPUS bash scripts/vm-net-up.sh
 # XNU's CPUs stay out of Linux's deep idle states: a hosted CPU with nothing to run sleeps in Linux, and waking it from
 # one (a thread made runnable on another CPU: every Mach message) took 0.6 ms on average on a DGX Spark, 10 us without.
 XLIST=$(python3 -c "print(' '.join(str(c) for c in ([int(c) for c in '$(cat /sys/module/fki/parameters/cpu_list 2>/dev/null | tr -d '\n')'.split(',') if c][:$CPUS] or list(range($CPUS)))))")
@@ -244,16 +246,20 @@ if [ "$SPARSE_MEM" = 1 ]; then
   sudo dmesg -C
   sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
     ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
-    input_in="$INPUT_IN" fb_dump="$FB_DUMP" keystore="$KEYSTORE" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" "${SPARSE_ARGS[@]}" ${XNU_ARGS:-} \
+    ${INPUT_IN:+input_in="$INPUT_IN"} fb_dump="$FB_DUMP" keystore="$KEYSTORE" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" "${SPARSE_ARGS[@]}" ${XNU_ARGS:-} \
     > /var/tmp/xnu-insmod.log 2>&1 < /dev/null &
   sleep 5
 else
   for try in 1 2 3 4 5 6 7 8 9; do
-    sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; echo 1 | sudo tee /proc/sys/vm/compact_memory >/dev/null
+    if ! [ "$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null)" -gt 0 ] 2>/dev/null; then
+      sync
+      echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null
+      echo 1 | sudo tee /proc/sys/vm/compact_memory >/dev/null
+    fi
     sudo dmesg -C
     sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
       ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
-      input_in="$INPUT_IN" fb_dump="$FB_DUMP" keystore="$KEYSTORE" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" ${XNU_ARGS:-} \
+      ${INPUT_IN:+input_in="$INPUT_IN"} fb_dump="$FB_DUMP" keystore="$KEYSTORE" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" ${XNU_ARGS:-} \
       > /var/tmp/xnu-insmod.log 2>&1 < /dev/null &
     sleep 5
     if sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >/dev/null; then	# a configuration error: no retry
