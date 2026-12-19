@@ -1240,6 +1240,8 @@ static void disk_async_in_run(void)
 	unsigned int slots[DISK_ASYNC_SLOTS];
 	int bad = 0;
 
+	CK(xnu_atomic_upcall(LINUX64_CALL_DISK_SUBMIT) && !xnu_atomic_upcall(LINUX64_CALL_IDLE) &&
+	    !xnu_atomic_upcall(LINUX64_CALL_DISK_SYNC) && !xnu_atomic_upcall(~0UL), "upcall MM classification");
 	memset(host_disk_buf, 0, sizeof(host_disk_buf));
 	memset(rbuf, 0, sizeof(rbuf));
 

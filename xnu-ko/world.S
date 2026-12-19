@@ -155,21 +155,32 @@ xnu_world_upcall:			/* x0 = stage, called by XNU with blr */
 	str	x10, [x9, #448]
 	mrs	x10, tpidrro_el0
 	str	x10, [x9, #456]
-	TO_LINUX_MM
 	add	x0, x9, #240		/* load Linux keys */
 	add	x1, x9, #328		/* save XNU keys */
 	bl	fki_pac_swap
 	mov	x0, x19
+	bl	xnu_atomic_upcall
+	mov	w22, w0
+	cbnz	w22, .Latomic_call
+	W(x9)
+	TO_LINUX_MM
+.Latomic_call:
+	mov	x0, x19
 	mov	x1, x20
 	mov	x2, x21
 	bl	xnu_hook
-	cbnz	x0, xnu_world_abort
+	cbz	x0, .Lresume
+	cbnz	w22, xnu_world_abort_mm
+	b	xnu_world_abort
+.Lresume:
 	W(x9)
+	cbnz	w22, .Lrestore_keys
 	ldr	x10, [x9, #448]
 	msr	tpidr_el0, x10
 	ldr	x10, [x9, #456]
 	msr	tpidrro_el0, x10
 	TO_XNU_MM
+.Lrestore_keys:
 	add	x0, x9, #328		/* load XNU keys */
 	add	x1, x9, #240		/* save Linux keys */
 	bl	fki_pac_swap

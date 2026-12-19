@@ -537,7 +537,7 @@ long fki_net_recv(void *buf, unsigned long len)
 {
 	struct fki_net_io io = { .out = buf, .len = len };
 
-	fki_linux_runs(fki_net_recv_body, &io);
+	fki_arch_linux_runs(fki_net_recv_body, &io);
 	return io.result;
 }
 EXPORT_SYMBOL(fki_net_recv);
@@ -597,7 +597,7 @@ long fki_net_recv_batch(void *buf, unsigned long len)
 {
 	struct fki_net_io io = { .out = buf, .len = len };
 
-	fki_linux_runs(fki_net_recv_batch_body, &io);
+	fki_arch_linux_runs(fki_net_recv_batch_body, &io);
 	return io.result;
 }
 EXPORT_SYMBOL(fki_net_recv_batch);
