@@ -206,6 +206,7 @@ if has_gcs; then
   PROXY_PORT=$(tr -d '\r\n' < "$PORT_FILE")
   MACOS_CCACHE=$(command -v ccache)
   export MACOS_CCACHE
+  export CCACHE_DIR="${RUNNER_TEMP:-/tmp}/ccache"
   export CCACHE_REMOTE_STORAGE="http://127.0.0.1:${PROXY_PORT}|layout=subdirs${ccache_ro}"
   export CCACHE_COMPILERCHECK="%compiler% --version"
   export CCACHE_BASEDIR="$HOME"

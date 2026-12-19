@@ -170,9 +170,8 @@ jobs:
           tok=""
           trap '[ -z "$tok" ] || rm -f "$tok"' EXIT
           if [ -n "$GCS_ACCESS_TOKEN" ]; then
-            umask 077
             tok=$(mktemp "$RUNNER_TEMP/gcs-tok.XXXXXX")
-            printf '%s' "$GCS_ACCESS_TOKEN" > "$tok"
+            (umask 077; printf '%s' "$GCS_ACCESS_TOKEN" > "$tok")
             export GCS_TOKEN_FILE="$tok"
           fi
           bash scripts/ci/xnu-cache-build.sh
