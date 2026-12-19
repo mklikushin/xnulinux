@@ -129,7 +129,7 @@ jobs:
         run: |
           echo "prefix=runs/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
           git cat-file -e "$IMAGE_SOURCE_COMMIT^{commit}" || { echo "::error::$IMAGE_SOURCE_COMMIT is not in this history"; exit 1; }
-          changed=$(git diff --name-only "$IMAGE_SOURCE_COMMIT" HEAD -- xnu-patches kexts scripts/vm-xnu-build.sh \
+          changed=$(git diff --name-only "$IMAGE_SOURCE_COMMIT" HEAD -- xnu-patches kexts scripts/vm-xnu-build.sh scripts/vm-xnu-kdk.py \
             scripts/vm-xnu-rebuild.sh scripts/kclink scripts/apple-kc scripts/free-kc scripts/darwin-target-flags.txt \
             scripts/kc-amfi-platform.py)
           kc=0; { [ -n "$changed" ] || [ "$FORCE_KC" = true ]; } && kc=1
