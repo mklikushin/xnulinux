@@ -72,11 +72,15 @@ def one(src):
     if a.kext_view:   # the kernel's own include paths are gone: the headers a kext builds against (Kernel.framework of this kernel)
         extra += [f'-I{KF}/PrivateHeaders', f'-I{KF}/Headers', '-idirafter', str(DVM / 'out/k27/xnu/EXTERNAL_HEADERS'), '-idirafter', str(NETINC), '-D__startup_func=', '-DDRIVER_PRIVATE', '-DNeXT']
     cmd[1:1] = extra
+    ccache = os.environ.get('MACOS_CCACHE')
+    if ccache:
+        cmd = [ccache, *cmd]
     env = dict(os.environ, CCC_OVERRIDE_OPTIONS='+-Wno-error')
     res = subprocess.run(cmd, cwd=r['directory'], capture_output=True, text=True, env=env)
     return src, dst, res
 objs, failed = [], 0
-with ThreadPoolExecutor(6) as ex:
+workers = min(os.cpu_count() or 6, 32)
+with ThreadPoolExecutor(workers) as ex:
     for src, dst, res in ex.map(one, a.sources):
         if res.returncode:
             failed += 1; print(f'FAILED {src}\n' + '\n'.join((res.stdout + res.stderr).splitlines()[:25]))
