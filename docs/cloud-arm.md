@@ -776,6 +776,26 @@ pointer's image (macOS hands it over as a layer of its own, which this display d
 without a GPU device, so it is in the dump at some times and not at others: no I-beam or resize arrows), frames are
 read while the display may be writing them (a torn frame now and then), one viewer at a time, no sound.
 
+### Check fullscreen transitions before UI tests
+
+On a disposable hosted Mac, run `tools/hosted/prepare-fullscreen.sh` as the logged-in desktop user before
+starting test workers. It needs clang and the macOS SDK. The check opens a window, takes focus and waits for
+AppKit to confirm both fullscreen entry and exit. On macOS 27.3 the window can acquire the fullscreen style
+while the completion notification never arrives, leaving applications waiting indefinitely.
+
+To allow recovery on an idle CI guest, copy both files and run the check from the checkout on your machine.
+
+```sh
+tar -C tools/hosted -cf - check-fullscreen.m prepare-fullscreen.sh |
+  tools/cloud/guest-ssh 'mkdir -p ~/fullscreen-check && cd ~/fullscreen-check && tar -xf - && ./prepare-fullscreen.sh --repair'
+```
+
+Only a transition timeout triggers recovery. The script asks the current user's Dock to exit, waits for
+it to relaunch and retries with a new window. If the retry also times out, it restarts universalaccessd
+in the same GUI session and checks once more. These actions briefly interrupt desktop and accessibility
+services. Recovery can still fail during login. A failed final check returns a nonzero status. Run it before
+opening other windows. This check does not grant screen recording permission or change accessibility preferences.
+
 ### Screen capture and scripting over ssh
 
 A program started from an ssh session cannot capture the screen (`screencapture`: "could not create image from display")
