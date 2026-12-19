@@ -320,9 +320,14 @@ void fki_idle_until(fki_u64 counter_deadline, fki_u64 max_ns, const volatile uns
 		fki_linux_runs(fki_yield_body, NULL);
 		return;
 	}
-	ns = div64_u64((counter_deadline - now) * 1000000ULL, freq) * 1000ULL;
-	if (ns > max_ns)
-		ns = max_ns;
+	/* CNTFRQ is 32 bits, so the fractional second product fits in u64. */
+	{
+		u64 rem, sec = div64_u64_rem(counter_deadline - now, freq, &rem);
+		u64 limit = min_t(u64, max_ns, KTIME_MAX);
+
+		ns = sec > div64_u64(limit, NSEC_PER_SEC) ? limit :
+			min_t(u64, limit, sec * NSEC_PER_SEC + div64_u64(rem * NSEC_PER_SEC, freq));
+	}
 	a.ns = ns;
 	a.wake = wake;
 	fki_linux_runs(fki_idle_body, &a);
