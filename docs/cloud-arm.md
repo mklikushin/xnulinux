@@ -817,7 +817,10 @@ tools/cloud/guest-ssh 'echo PASSWORD | sudo -S sh /tmp/grant.sh'
 
 Check: `screencapture -x /tmp/s.png` writes a 1280x800 image, and
 `osascript -e 'tell application "Finder" to get name of startup disk'` prints `Macintosh HD` at once. Its header says how
-to grant other programs and targets and how to take the grants out again. macOS 27 still shows one dialog the first time an ssh session
+to grant other programs and targets and how to take the grants out again. For unattended GUI runners started through an
+Aqua LaunchAgent (where `tccd` attributes `ScreenCaptureKit` requests to the launching shell, runtime, or app bundle
+rather than `sshd-keygen-wrapper`), pass those executables and bundle identifiers in `CLIENTS` (for example
+`CLIENTS="/bin/zsh /bin/sh /bin/bash /usr/sbin/screencapture com.example.app"`). macOS 27 still shows one dialog the first time an ssh session
 captures the screen, and again every 30 days (`"com.apple.sshd-session" is requesting to bypass the system private
 window picker`): the capture works anyway; click Allow once with `tools/cloud/guest-input` (writing replayd's
 `ScreenCaptureApprovals.plist` beforehand did not prevent it). Tested on a Mac-built disk (macOS 27.2.1) on a
@@ -846,12 +849,18 @@ pmset -a sleep 0 displaysleep 0 disksleep 0 powernap 0
 `cryptexd` and `locationd` are on the list because they crashed repeatedly here; the others are idle work for hardware
 or services the hosted system does not have.
 
-**Guest**, as the user `xnu` (less for the compositor to blend and animate):
+**Guest**, as the user `xnu` (less for the compositor to blend and animate, and no startup icon/widget rendering burst
+that blocks `Dock` on `iconservicesagent` during login):
 
 ```sh
 defaults write com.apple.universalaccess reduceTransparency -bool true
 defaults write com.apple.universalaccess reduceMotion -bool true
 defaults write com.apple.Accessibility ReduceMotionEnabled -bool true
+defaults write com.apple.dock persistent-apps -array
+defaults write com.apple.dock persistent-others -array
+defaults write com.apple.dock show-recents -bool false
+defaults write com.apple.WindowManager StandardHideWidgets -bool true
+defaults write com.apple.WindowManager StageManagerHideWidgets -bool true
 ```
 
 These three lines are the settings that were applied, but the exact command lines were not kept; check them in System
