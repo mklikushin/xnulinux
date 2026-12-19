@@ -3,7 +3,9 @@
 # tests/apple-kc/test_im4p.py, with the lzfse tool for the LZFSE round trip. Nothing of Apple's is read.
 name: im4p
 on:
+  workflow_dispatch:
   push:
+    branches: [main]
     paths:
       - .github/workflows/im4p.yml
       - scripts/apple-kc/im4p.py
@@ -13,18 +15,22 @@ on:
       - .github/workflows/im4p.yml
       - scripts/apple-kc/im4p.py
       - tests/apple-kc/test_im4p.py
+permissions:
+  contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest]
+        # the macOS leg runs after the merge (push to main) and on request, not for each pull request: GitHub gives
+        # an account only a few macOS runners at once
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04","macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: lzfse
         run: |
           if [ "$RUNNER_OS" = Linux ]; then

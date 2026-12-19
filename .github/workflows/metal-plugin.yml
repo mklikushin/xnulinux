@@ -6,7 +6,15 @@ name: metal-plugin
   workflow_call:
   workflow_dispatch:
   push:
-    branches: [ci/metal-plugin]
+    branches: [main, ci/metal-plugin]
+    paths:
+      - .github/workflows/metal-plugin.yml
+      - gpu/xnu-cpu-metal/**
+      - gpu/venus/**
+      - gpu/xnu-drm/**
+      - scripts/darwin-target-flags.txt
+  pull_request:
+    branches: [main]
     paths:
       - .github/workflows/metal-plugin.yml
       - gpu/xnu-cpu-metal/**
@@ -15,6 +23,9 @@ name: metal-plugin
       - scripts/darwin-target-flags.txt
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   bundle:
     runs-on: macos-latest
@@ -23,7 +34,7 @@ jobs:
       run:
         working-directory: gpu/xnu-cpu-metal
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Host
@@ -54,7 +65,7 @@ jobs:
         run: scripts/build-m2v.sh
       - name: LLVM for arm64e (cache)
         id: llvm
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: gpu/xnu-cpu-metal/build/llvm-arm64e-install
           key: llvm-arm64e-${{ runner.os }}-${{ hashFiles('gpu/xnu-cpu-metal/scripts/fetch-sources.sh', 'gpu/xnu-cpu-metal/scripts/build-llvm-arm64e.sh') }}
@@ -95,7 +106,7 @@ jobs:
           COPYFILE_DISABLE=1 tar -C dist -cf "$RUNNER_TEMP/XnuCpuMetal.bundle.tar" XnuCpuMetal.bundle
           gzip -n "$RUNNER_TEMP/XnuCpuMetal.bundle.tar"
           shasum -a 256 "$RUNNER_TEMP/XnuCpuMetal.bundle.tar.gz"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: XnuCpuMetal.bundle
           path: ${{ runner.temp }}/XnuCpuMetal.bundle.tar.gz

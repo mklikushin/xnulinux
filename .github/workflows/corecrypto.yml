@@ -5,7 +5,9 @@
 # portable C.
 name: corecrypto
 on:
+  workflow_dispatch:
   push:
+    branches: [main]
     paths:
       - .github/workflows/corecrypto.yml
       - kexts/free/corecrypto/**
@@ -15,18 +17,22 @@ on:
       - .github/workflows/corecrypto.yml
       - kexts/free/corecrypto/**
       - xnu-patches/corecrypto/**
+permissions:
+  contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm, ubuntu-24.04, macos-latest]
+        # the macOS leg runs after the merge (push to main) and on request, not for each pull request: GitHub gives
+        # an account only a few macOS runners at once
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04-arm","ubuntu-24.04"]' || '["ubuntu-24.04-arm","ubuntu-24.04","macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Compiler and OpenSSL's headers
         if: runner.os == 'Linux'
         run: |

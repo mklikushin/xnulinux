@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Deletes what a canary run (canary.yml) left behind in project xnulinux-ci-canary: VMs labelled xnu-canary=true older
+# than SWEEP_AFTER_MINUTES, and xnu-canary-* disks attached to no VM. GCE already deletes a canary VM at its
+# max-run-duration and the bucket deletes objects after 7 days; this catches anything those miss.
+#
+# SECURITY: the same gates as canary.yml (see its header). Scheduled runs use main's copy of this file and run as the
+# user who last changed it; the Workload Identity provider accepts a schedule event only on refs/heads/main, from a
+# workflow file named canary*, with actor mklikushin. Its identity can only list and delete canary VMs and disks.
+name: canary-sweeper
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: canary-sweeper
+  cancel-in-progress: false
+env:
+  GCP_PROJECT: xnulinux-ci-canary
+  WIF_PROVIDER: projects/786391197161/locations/global/workloadIdentityPools/github-xnulinux/providers/mklikushin-xnulinux
+  GCP_SERVICE_ACCOUNT: canary-ci@xnulinux-ci-canary.iam.gserviceaccount.com
+  SWEEP_AFTER_MINUTES: 100
+jobs:
+  sweep:
+    if: github.repository == 'mklikushin/xnulinux' && github.actor == 'mklikushin'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.GCP_SERVICE_ACCOUNT }}
+          create_credentials_file: true
+          export_environment_variables: true
+      - name: Old canary VMs and loose disks
+        run: |
+          cutoff=$(date -u -d "-${SWEEP_AFTER_MINUTES} minutes" +%Y-%m-%dT%H:%M:%SZ)
+          gcloud compute instances list --project="$GCP_PROJECT" \
+            --filter="labels.xnu-canary=true AND creationTimestamp<'$cutoff'" --format='value(name,zone.basename())' |
+          while read -r name zone; do
+            echo "deleting VM $name ($zone)"
+            gcloud compute instances delete "$name" --project="$GCP_PROJECT" --zone="$zone" --delete-disks=all --quiet
+          done
+          gcloud compute disks list --project="$GCP_PROJECT" --filter="name~'^xnu-canary-' AND -users:*" \
+            --format='value(name,zone.basename())' |
+          while read -r name zone; do
+            echo "deleting disk $name ($zone)"
+            gcloud compute disks delete "$name" --project="$GCP_PROJECT" --zone="$zone" --quiet
+          done
+          echo "left:"; gcloud compute instances list --project="$GCP_PROJECT" --format='table(name,status,creationTimestamp)'
