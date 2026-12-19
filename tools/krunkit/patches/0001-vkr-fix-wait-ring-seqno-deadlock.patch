@@ -1,0 +1,223 @@
+From: xnulinux <xnulinux@local>
+Subject: [PATCH] vkr: prevent vkWaitRingSeqnoMESA from deadlocking the virtio-gpu worker thread
+
+Backport upstream virglrenderer's vkWaitRingSeqnoMESA / vkr_ring_thread
+synchronization fixes to slp/virglrenderer 0.10.4e-krunkit:
+
+1. Wake the target ring (vkr_ring_notify) when entering vkWaitRingSeqnoMESA
+   after publishing ctx->wait_ring.id, so an idle ring sleeping in
+   cnd_wait(&ring->cond) never self-deadlocks against the single in-process
+   libkrun virtio-gpu worker thread.
+2. Detect unreachable ring wait seqnos in vkr_ring_thread, avoid putting a
+   ring to sleep while a virtqueue wait is active, and wake ctx->wait_ring.cond
+   via vkr_context_on_ring_fatal() when a ring exits fatally so
+   vkr_context_wait_ring_seqno() never sleeps forever.
+
+---
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index c17dcc1..7523a62 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -403,13 +403,6 @@ vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id)
+    vkr_context_remove_resource(ctx, res_id);
+ }
+ 
+-static inline bool
+-vkr_seqno_ge(uint32_t a, uint32_t b)
+-{
+-   /* a >= b, but deal with wrapping as well */
+-   return (a - b) <= INT32_MAX;
+-}
+-
+ void
+ vkr_context_on_ring_seqno_update(struct vkr_context *ctx,
+                                  uint64_t ring_id,
+@@ -421,6 +414,31 @@ vkr_context_on_ring_seqno_update(struct vkr_context *ctx,
+    mtx_unlock(&ctx->wait_ring.mutex);
+ }
+ 
++bool
++vkr_context_get_wait_ring_seqno(struct vkr_context *ctx,
++                                uint64_t ring_id,
++                                uint32_t *out_seqno)
++{
++   bool wait_ring = false;
++   mtx_lock(&ctx->wait_ring.mutex);
++   if (ctx->wait_ring.id == ring_id) {
++      wait_ring = true;
++      *out_seqno = (uint32_t)ctx->wait_ring.seqno;
++   }
++   mtx_unlock(&ctx->wait_ring.mutex);
++   return wait_ring;
++}
++
++void
++vkr_context_on_ring_fatal(struct vkr_context *ctx)
++{
++   vkr_context_set_fatal(ctx);
++
++   mtx_lock(&ctx->wait_ring.mutex);
++   cnd_signal(&ctx->wait_ring.cond);
++   mtx_unlock(&ctx->wait_ring.mutex);
++}
++
+ bool
+ vkr_context_wait_ring_seqno(struct vkr_context *ctx,
+                             struct vkr_ring *ring,
+@@ -433,13 +451,26 @@ vkr_context_wait_ring_seqno(struct vkr_context *ctx,
+    mtx_lock(&ctx->wait_ring.mutex);
+    ctx->wait_ring.id = ring->id;
+    ctx->wait_ring.seqno = ring_seqno;
+-   while (ok && !vkr_seqno_ge(vkr_ring_load_head(ring), ring_seqno)) {
++   while (!vkr_context_get_fatal(ctx) &&
++          !(vkr_ring_load_status(ring) & VK_RING_STATUS_FATAL_BIT_MESA) && ok &&
++          !vkr_seqno_ge(vkr_ring_load_head(ring), ring_seqno)) {
++      /* Wake an idle ring after wait_ring.id is visible, without holding wait_ring.mutex
++       * across ring->mutex to preserve lock ordering.
++       */
++      mtx_unlock(&ctx->wait_ring.mutex);
++      vkr_ring_notify(ring);
++      mtx_lock(&ctx->wait_ring.mutex);
++      if (vkr_context_get_fatal(ctx) ||
++          (vkr_ring_load_status(ring) & VK_RING_STATUS_FATAL_BIT_MESA) ||
++          vkr_seqno_ge(vkr_ring_load_head(ring), ring_seqno))
++         break;
+       ok = cnd_wait(&ctx->wait_ring.cond, &ctx->wait_ring.mutex) == thrd_success;
+    }
+    ctx->wait_ring.id = 0;
+    mtx_unlock(&ctx->wait_ring.mutex);
+ 
+-   return ok;
++   return ok && !vkr_context_get_fatal(ctx) &&
++          !(vkr_ring_load_status(ring) & VK_RING_STATUS_FATAL_BIT_MESA);
+ }
+ 
+ static inline const char *
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 931d103..c9fe406 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -240,11 +240,26 @@ vkr_context_get_object(struct vkr_context *ctx, vkr_object_id obj_id)
+    return likely(entry) ? entry->data : NULL;
+ }
+ 
++static inline bool
++vkr_seqno_ge(uint32_t a, uint32_t b)
++{
++   /* a >= b, but deal with wrapping as well */
++   return (a - b) <= INT32_MAX;
++}
++
+ void
+ vkr_context_on_ring_seqno_update(struct vkr_context *ctx,
+                                  uint64_t ring_id,
+                                  uint64_t ring_seqno);
+ 
++bool
++vkr_context_get_wait_ring_seqno(struct vkr_context *ctx,
++                                uint64_t ring_id,
++                                uint32_t *out_seqno);
++
++void
++vkr_context_on_ring_fatal(struct vkr_context *ctx);
++
+ bool
+ vkr_context_wait_ring_seqno(struct vkr_context *ctx,
+                             struct vkr_ring *ring,
+diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+index ee4f1ef..9b9c3bd 100644
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -252,10 +252,13 @@ vkr_ring_thread(void *arg)
+    int ret = 0;
+    while (ring->started) {
+       bool wait = false;
+-      if (vkr_ring_now() >= last_submit + ring->idle_timeout) {
++      uint32_t wait_ring_seqno = 0;
++      if (vkr_ring_now() >= last_submit + ring->idle_timeout &&
++          !vkr_context_get_wait_ring_seqno(ctx, ring->id, &wait_ring_seqno)) {
+          ring->pending_notify = false;
+          vkr_ring_set_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
+-         wait = ring->buffer.cur == vkr_ring_load_tail(ring);
++         wait = ring->buffer.cur == vkr_ring_load_tail(ring) &&
++                !vkr_context_get_wait_ring_seqno(ctx, ring->id, &wait_ring_seqno);
+          if (!wait)
+             vkr_ring_unset_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
+       }
+@@ -264,8 +267,15 @@ vkr_ring_thread(void *arg)
+          TRACE_SCOPE("ring idle");
+ 
+          mtx_lock(&ring->mutex);
+-         if (ring->started && !ring->pending_notify)
+-            cnd_wait(&ring->cond, &ring->mutex);
++         while (ring->started && !ring->pending_notify) {
++            ret = cnd_wait(&ring->cond, &ring->mutex);
++            if (ret != thrd_success) {
++               vkr_log("%s: ring idle cnd_wait has failed(%d)", __func__, ret);
++               mtx_unlock(&ring->mutex);
++               ret = -EINVAL;
++               goto out;
++            }
++         }
+          vkr_ring_unset_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
+          mtx_unlock(&ring->mutex);
+ 
+@@ -294,12 +304,26 @@ vkr_ring_thread(void *arg)
+          last_submit = vkr_ring_now();
+          relax_iter = 0;
+       } else {
++         /* Get the active wait_ring seqno first to ensure ordering. */
++         if (vkr_context_get_wait_ring_seqno(ctx, ring->id, &wait_ring_seqno)) {
++            const uint32_t ring_tail = vkr_ring_load_tail(ring);
++            if (unlikely(!vkr_seqno_ge(ring_tail, wait_ring_seqno))) {
++               vkr_log("%s: ring seqno(%u) unable to reach wait seqno(%u)", __func__,
++                       ring_tail, wait_ring_seqno);
++               ret = -EINVAL;
++               break;
++            }
++         }
++
+          vkr_ring_relax(&relax_iter);
+       }
+    }
+ 
+-   if (ret < 0)
++out:
++   if (ret < 0) {
+       vkr_ring_set_status_bits(ring, VK_RING_STATUS_FATAL_BIT_MESA);
++      vkr_context_on_ring_fatal(ctx);
++   }
+ 
+    return ret;
+ }
+diff --git a/src/venus/vkr_ring.h b/src/venus/vkr_ring.h
+index 8f3b8a2..e897a81 100644
+--- a/src/venus/vkr_ring.h
++++ b/src/venus/vkr_ring.h
+@@ -134,6 +134,12 @@ vkr_ring_load_head(const struct vkr_ring *ring)
+    return atomic_load_explicit(ring->control.head, memory_order_acquire);
+ }
+ 
++static inline uint32_t
++vkr_ring_load_status(const struct vkr_ring *ring)
++{
++   return atomic_load_explicit(ring->control.status, memory_order_acquire);
++}
++
+ static inline void
+ vkr_ring_set_status_bits(struct vkr_ring *ring, uint32_t mask)
+ {
+diff --git a/src/venus/vkr_transport.c b/src/venus/vkr_transport.c
+index 89a45e4..9587df2 100644
+--- a/src/venus/vkr_transport.c
++++ b/src/venus/vkr_transport.c
+@@ -338,6 +338,9 @@ vkr_dispatch_vkWaitRingSeqnoMESA(struct vn_dispatch_context *dispatch,
+       return;
+    }
+ 
++   /* Ensure an idle ring wakes up to process pending cmds or error out invalid waits. */
++   vkr_ring_notify(ring);
++
+    if (!vkr_context_wait_ring_seqno(ctx, ring, args->seqno))
+       vkr_context_set_fatal(ctx);
+ }
