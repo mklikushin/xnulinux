@@ -58,10 +58,12 @@ TUNE_SYSTEM = ['com.apple.security.cryptexd', 'com.apple.locationd', 'com.apple.
                'com.apple.findmy.findmybeaconingd', 'com.apple.icloud.findmydeviced', 'com.apple.findmymacd',
                'com.apple.findmymacmessenger', 'com.apple.softwareupdated', 'com.apple.mobile.softwareupdated', 'com.apple.adid',
                'com.apple.fairplayd', 'com.apple.fairplaydeviceidentityd', 'com.apple.modelcatalogd', 'com.apple.perfpowermetricd']
-# User agents of the voice assistant, suggestions, weather, tips, photo and media analysis. com.apple.siriactionsd is NOT in
-# this list and must stay enabled: three control-centre widgets ask it for their actions and crash at every login without it.
-TUNE_USER = '''amsengagementd assistantd biomesyncd cloudphotod duetexpertd familycircled financed gamed knowledge-agent
-mediaanalysisd mediastream.mstreamd ndoagent newsd parsecd passd photoanalysisd suggestd tipsd weather weatherd
+# User agents of the voice assistant, suggestions, Spotlight indexing, weather, tips, photo and media analysis.
+# com.apple.siriactionsd is NOT in this list and must stay enabled: three control-centre widgets ask it for their
+# actions and crash at every login without it.
+TUNE_USER = '''amsengagementd assistantd biomesyncd cloudphotod corespotlightd duetexpertd familycircled financed gamed
+knowledge-agent mediaanalysisd mediastream.mstreamd ndoagent newsd parsecd passd photoanalysisd Spotlight
+spotlightknowledged spotlightknowledged.updater suggestd tipsd weather weatherd
 Siri.ActionPredictionNotifications Siri.agent Siri.running SiriTTSTrainingAgent siri.activation siri.analytics.assistant
 siri.attendingstates.xpc siri.audiopowerupdate.xpc siri.context.service siri.contextcollector siri.deviceselection
 siri.hearables siri.inference.EntityMatcher.admin siri.intelligence siri.invoke siri.localspeechrecognitionbridge.xpc
@@ -313,13 +315,17 @@ def cmd_stage(args):
             root_write(path, plistlib.dumps(user_disabled))
         else:
             sudo('rm', '-f', path)
-        # 5. the rest of the tuning: no Spotlight indexing, no Power Nap, sRGB display profile, less for the compositor to blend and animate
+        # 5. the rest of the tuning: no Spotlight indexing, no Power Nap, sRGB display profile, less for the compositor to blend and animate,
+        # empty Dock tiles (Dock otherwise blocks on iconservicesagent rendering 18 Liquid Glass app icons on CPU Metal at login, stalling
+        # fullscreen and minimize transitions) and hidden desktop widgets (keeps NotificationCenter idle at login)
         job = D / 'Library/LaunchDaemons/xnulinux.tune.plist'
         srgb_agent = D / 'Library/LaunchAgents/xnulinux.display-srgb.plist'
         prefs = [(D / 'Library/Preferences/com.apple.universalaccess.plist', {'reduceTransparency': True, 'reduceMotion': True}, '644', '0:0'),
                  (D / 'Library/Preferences/com.apple.Accessibility.plist', {'ReduceMotionEnabled': True}, '644', '0:0'),
                  (home / 'Library/Preferences/com.apple.universalaccess.plist', {'reduceTransparency': True, 'reduceMotion': True}, '600', '501:20'),
-                 (home / 'Library/Preferences/com.apple.Accessibility.plist', {'ReduceMotionEnabled': True}, '600', '501:20')]
+                 (home / 'Library/Preferences/com.apple.Accessibility.plist', {'ReduceMotionEnabled': True}, '600', '501:20'),
+                 (home / 'Library/Preferences/com.apple.dock.plist', {'persistent-apps': [], 'persistent-others': [], 'show-recents': False}, '600', '501:20'),
+                 (home / 'Library/Preferences/com.apple.WindowManager.plist', {'StandardHideWidgets': True, 'StageManagerHideWidgets': True}, '600', '501:20')]
         if tune:
             root_write(job, plistlib.dumps({'Label': 'xnulinux.tune', 'RunAtLoad': True, 'ProgramArguments': [
                 '/bin/sh', '-c', '/usr/bin/mdutil -a -i off; /usr/bin/pmset -a powernap 0']}))
