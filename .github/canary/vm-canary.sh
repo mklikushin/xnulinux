@@ -124,25 +124,30 @@ done
 [ "${RESULT[modules]:-}" = fail ] || result modules pass
 result boot pass
 
-# --- tests in the hosted macOS
+# --- tests in the hosted macOS (independent suites run in parallel)
 tar -C /opt/xnulinux/tests -cf - hosted | gssh 'rm -rf ~/canary && mkdir -p ~/canary && tar -xf - -C ~/canary' ||
   { result hosted-tests fail; exit 1; }
-say "tests/hosted/run.sh"
-if timeout 900 "${GSSH[@]}" 'cd ~/canary/hosted && sh run.sh' > "$R/hosted-tests.log" 2>&1; then
-  result hosted-tests pass
-else result hosted-tests fail; fi
+say "running hosted-tests and swiftc in parallel"
+t_suites=$SECONDS
+timeout 900 "${GSSH[@]}" 'cd ~/canary/hosted && sh run.sh' > "$R/hosted-tests.log" 2>&1 &
+pid_hosted=$!
+timeout 600 "${GSSH[@]}" 'cd ~/canary && printf "let s = (1...1000).reduce(0, +)\nprint(\"SWIFT_OK \\(s)\")\n" > t.swift && swiftc -O t.swift -o t && ./t' \
+  > "$R/swift.log" 2>&1 &
+pid_swift=$!
+
+if wait "$pid_hosted"; then result hosted-tests pass; else result hosted-tests fail; fi
 cat "$R/hosted-tests.log"
 
+wait "$pid_swift" || true
+cat "$R/swift.log"
+if grep -q 'SWIFT_OK 500500' "$R/swift.log"; then result swift pass; else result swift fail; fi
+
+# Run memverify right after timers.c finishes so 4 GiB memory bandwidth never perturbs timer bounds
 say "memverify $MEM_GIB"
 timeout 900 "${GSSH[@]}" "cd ~/canary/hosted && clang -O2 -o memverify memverify.c && ./memverify $MEM_GIB" > "$R/memverify.log" 2>&1
 cat "$R/memverify.log"
 if grep -q ', 0 bad' "$R/memverify.log"; then result memverify pass; else result memverify fail; fi
-
-say "swiftc"
-timeout 600 "${GSSH[@]}" 'cd ~/canary && printf "let s = (1...1000).reduce(0, +)\nprint(\"SWIFT_OK \\(s)\")\n" > t.swift && swiftc -O t.swift -o t && ./t' \
-  > "$R/swift.log" 2>&1
-cat "$R/swift.log"
-if grep -q 'SWIFT_OK 500500' "$R/swift.log"; then result swift pass; else result swift fail; fi
+say "guest suites finished in $((SECONDS - t_suites)) s"
 
 # --- reboots of the hosted system: the desktop comes back each time, and what crashed since that boot
 # (the check is tools/cloud/boot-cycle.sh's, run here instead of through vm-ssh/guest-ssh)
