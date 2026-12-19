@@ -430,6 +430,13 @@ guest instead, or build the disk again.
   `tools/hosted/install-developer-tools.sh`, run as root in the guest, installs Apple's Command Line Tools (clang, git,
   make, python3, swift, the macOS SDK) from Apple's update server: 520 MB to fetch, about five minutes on a Google Cloud
   C4A VM, tested on a disk built by this section. After it `tests/hosted/run.sh` builds its own programs.
+  For build images that need Metal, install full Xcode separately, select it with `xcode-select` and have an
+  authorized operator review and accept its license. Before capturing the disk, run
+  `sudo bash tools/hosted/prepare-xcode.sh system` inside macOS to install first-launch packages.
+  Then log in as the build user and run `bash tools/hosted/prepare-xcode.sh metal` from that session.
+  This mounts Metal under the build account's Library.
+  Allow network access for the component download. On a fresh boot, verify `xcodebuild -checkFirstLaunchStatus`
+  and `xcrun metal --version` as that account before releasing the image.
 - **No Recovery system.** There is no Recovery container, the Recovery volume is empty, and Preboot holds only the
   App cryptex, not the boot files a real Mac's firmware reads. A hosted boot uses none of them.
 - **Files are stored uncompressed, and without their BSD file flags.** The Linux APFS driver reads Apple's
