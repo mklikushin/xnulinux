@@ -467,6 +467,9 @@ class Session:
             since = t - last_push
             cur = None
             if is_chr or tail < 0:
+                if last is not None and since < min(min_gap, 0.5):
+                    time.sleep(min(min_gap, 0.5) - since)
+                    continue
                 cur = mm[:size]
             else:
                 for _ in range(6):
