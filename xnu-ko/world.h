@@ -32,4 +32,5 @@ void xnu_world_upcall_el0(unsigned long call, unsigned long a1, unsigned long a2
 /* Where an XNU fault that cannot be handled returns to (still with XNU's keys and user half): back to Linux's, then out. */
 void xnu_world_fault_abort(void);
 /* Linux-world handler: return 0 to resume XNU, nonzero to end the run. */
+int xnu_atomic_upcall(unsigned long call);
 long xnu_hook(unsigned long stage, unsigned long a1, unsigned long a2);

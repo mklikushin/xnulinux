@@ -15,7 +15,7 @@
 int host_signal, host_irqs_off;
 static const void *host_bad;			/* a user address that faults */
 static void (*host_copying)(void);		/* what happens while the device copies a write's bytes in */
-static int runs;				/* wakeups made on a stack of Linux's: fki_linux_runs_ext's calls */
+static int runs;				/* wakeups made on a stack of Linux's: fki_arch_linux_runs's calls */
 static unsigned int events;			/* host events raised and not looked at yet */
 static int raised;				/* fki_event_raise's calls */
 static struct miscdevice *registered[8];
@@ -39,7 +39,7 @@ void misc_deregister(struct miscdevice *m) { nregistered--; }
 
 #include "../../fki_chan.c"
 
-void fki_linux_runs_ext(void (*fn)(void *), void *arg) { runs++; fn(arg); }
+void fki_arch_linux_runs(void (*fn)(void *), void *arg) { runs++; fn(arg); }
 void fki_event_raise(unsigned int e) { __atomic_or_fetch(&events, e, __ATOMIC_SEQ_CST); __atomic_add_fetch(&raised, 1, __ATOMIC_SEQ_CST); }
 
 static int bad;

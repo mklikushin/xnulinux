@@ -1860,6 +1860,22 @@ static void xnu_chans_close(void)
 
 /* XNU calls into the host: enum linux64_call (linux64_abi.h); a non-zero return ends the run */
 static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsigned long a2);
+/* Only calls that keep interrupts and preemption disabled may retain XNU's user mappings. */
+int xnu_atomic_upcall(unsigned long call)
+{
+	switch (call) {
+	case LINUX64_CALL_IPI:
+	case LINUX64_CALL_DISK_SUBMIT:
+	case LINUX64_CALL_DISK_COMPLETE:
+	case LINUX64_CALL_NET_RECV:
+	case LINUX64_CALL_NET_RECV_BATCH:
+	case LINUX64_CALL_WALLCLOCK:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
 long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 {
 	unsigned in_s = this_slot();	/* the thread is bound to its CPU while in the host */
