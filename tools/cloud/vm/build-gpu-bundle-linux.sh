@@ -76,6 +76,21 @@ do_preflight() {
   [ -z "$missing" ] || { err "missing:$missing. On Ubuntu: sudo apt-get install -y clang-21 lld-21 llvm-21 cmake ninja-build meson glslang-tools python3-mako git curl build-essential"; return 3; }
   say "host ok: $("$L/clang" --version | head -1), SDK $(basename "$SDK"), $JOBS jobs"
 }
+# A work tree contains patched dependencies and cargo outputs. Never mix revisions.
+metal=$REPO/gpu/xnu-cpu-metal
+inputs=$(
+  cd "$metal" &&
+    find patches scripts src/xnu-m2v-bridge -type f ! -path '*/target/*' -print0 |
+      LC_ALL=C sort -z | xargs -0 sha256sum &&
+    sha256sum "$HERE/build-disk-linux.lock"
+) || die "cannot fingerprint GPU inputs" 1
+if [ -d "$G" ] && [ "$(cat "$WORK/inputs.sha256" 2>/dev/null)" != "$inputs" ]; then
+  die "stale GPU work directory: use a new --work for changed dependencies" 1
+fi
+printf '%s\n' "$inputs" >"$WORK/inputs.sha256" || die "cannot record GPU inputs" 1
+plugin=$metal/src/xnu-cpu-metal-bundle
+bundle_key=$(cd "$plugin" && sha256sum ./* | sha256sum) || die "cannot fingerprint plugin" 1
+
 do_sources() {
   mkdir -p "$G" "$O" && cp -R "$REPO/gpu/xnu-cpu-metal/." "$G/" || return 1
   bash "$G/scripts/fetch-sources.sh" || return 1
@@ -234,7 +249,8 @@ check_lavapipe() { [ -s "$O/lavapipe-arm64/lib/libvulkan_lvp.dylib" ] && [ -s "$
 do_bundle() {
   local B=$OUT/XnuCpuMetal.bundle T=$O/bundle-tmp a n
   rm -rf "$B" "$T"; mkdir -p "$B/Contents/MacOS" "$B/Contents/Frameworks" "$B/Contents/Resources/vulkan/icd.d" "$T" || return 1
-  cp "$G/src/xnu-cpu-metal-bundle/Info.plist" "$B/Contents/Info.plist"
+  rm -f "$OUT/.bundle.sha256" || return 1
+  cp "$plugin/Info.plist" "$B/Contents/Info.plist" || return 1
   thin() { cp -L "$2" "$T/$1" && chmod u+w "$T/$1" && "$L/llvm-install-name-tool" -id "@rpath/${1%.arm64*}" "$T/$1" && resign "$T/$1"; }
   thin libxnu_m2v.dylib.arm64 "$G/src/xnu-m2v-bridge/target/aarch64-apple-darwin/release/libxnu_m2v.dylib" && thin libxnu_m2v.dylib.arm64e "$O/m2v-arm64e/libxnu_m2v.dylib" &&
     thin libvulkan.1.dylib.arm64 "$O/vkl-arm64-install/lib/libvulkan.1.dylib" && thin libvulkan.1.dylib.arm64e "$O/vkl-arm64e-install/lib/libvulkan.1.dylib" &&
@@ -243,7 +259,7 @@ do_bundle() {
   for a in $ARCHS; do
     # shellcheck disable=SC2046
     "$L/clang++" --target="$a-apple-macos14.0" -isysroot "$SDK" $(ldflags "$a") -bundle -O2 -std=c++20 -fobjc-arc -F"$SDK/System/Library/PrivateFrameworks" \
-      -I"$G/src/xnu-m2v-bridge/include" -I"$G/src/xnu-cpu-metal-bundle" "$G/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm" -L"$B/Contents/Frameworks" -lxnu_m2v \
+      -I"$G/src/xnu-m2v-bridge/include" -I"$plugin" "$plugin/XnuCpuMetalPlugin.mm" -L"$B/Contents/Frameworks" -lxnu_m2v \
       -Wl,-rpath,@loader_path/../Frameworks -framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework IOGPU -o "$T/XnuCpuMetal.$a" || return 1
   done
   "$L/llvm-lipo" -create "$T/XnuCpuMetal.arm64" "$T/XnuCpuMetal.arm64e" -output "$B/Contents/MacOS/XnuCpuMetal" || return 1
@@ -253,6 +269,7 @@ do_bundle() {
   rm -rf "$T"
 }
 check_bundle() {
+  [ "$(cat "$OUT/.bundle.sha256" 2>/dev/null)" = "$bundle_key $inputs" ] || return 1
   local f
   for f in MacOS/XnuCpuMetal Frameworks/libxnu_m2v.dylib Frameworks/libvulkan.1.dylib Frameworks/libvulkan_lvp.dylib; do
     case "$("$L/llvm-lipo" -archs "$OUT/XnuCpuMetal.bundle/Contents/$f" 2>/dev/null)" in "arm64 arm64e"*) ;; *) return 1;; esac
@@ -266,6 +283,9 @@ for s in $STAGES; do
   say "$s: start"; t0=$(date +%s)
   if [ "$s" = preflight ]; then do_preflight; rc=$?; else "do_$s" > "$WORK/logs/$s.log" 2>&1; rc=$?; fi
   [ $rc = 0 ] || { err "stage $s failed (status $rc); see $WORK/logs/$s.log. Fix the cause and run the same command again."; exit $rc; }
+  if [ "$s" = bundle ]; then
+    printf '%s\n' "$bundle_key $inputs" >"$OUT/.bundle.sha256" || die "cannot record plugin inputs" 1
+  fi
   [ "$s" = preflight ] || "check_$s" || { err "stage $s ran but its output is not there; see $WORK/logs/$s.log"; exit 1; }
   say "$s: done in $(( $(date +%s) - t0 )) s"
 done

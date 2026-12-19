@@ -42,7 +42,7 @@ if command -v dnsmasq >/dev/null; then
     left=; for p in $OLD; do ! sudo kill -0 "$p" 2>/dev/null || left=1; done
     [ -n "$left" ] || break; sleep 0.1
   done
-  if sudo dnsmasq --interface=xnu0 --bind-interfaces --except-interface=lo --dhcp-range=192.168.77.2,192.168.77.50,12h \
+  if sudo ${HOSTCPUS:+taskset -c "$HOSTCPUS"} dnsmasq --interface=xnu0 --bind-interfaces --except-interface=lo --dhcp-range=192.168.77.2,192.168.77.50,12h \
     --dhcp-option=3,192.168.77.1 --dhcp-option=6,192.168.77.1 --pid-file=/run/dnsmasq-xnu0.pid
   then D=yes; else D="DID NOT START (the hosted system gets no address and no DNS)"; fi
 fi

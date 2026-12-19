@@ -13,12 +13,18 @@ set -uo pipefail
 case "${1:-}" in -h|--help) sed -n '3,/^set /{/^#/!d;s/^# \{0,1\}//;p;}' "$0"; exit 0;; esac
 D=${1:?usage: boot-image.sh DIR [wait-seconds]}; W=${2:-90}
 for f in mac.img mac.conf trustcache.bin; do [ -e "$D/$f" ] || { echo "boot-image: no $D/$f" >&2; exit 2; }; done
+D=$(cd "$D" && pwd -P) || exit 2
+modules=$(lsmod) || exit 1
+if grep -q '^xnu ' <<<"$modules"; then
+  echo "boot-image: xnu.ko is already loaded" >&2
+  exit 1
+fi
 cd "${XNU_REPO:-$HOME/w/poc}" || { echo "boot-image: no repository at ${XNU_REPO:-$HOME/w/poc} (set XNU_REPO)" >&2; exit 2; }
-sudo cp "$D/trustcache.bin" /lib/firmware/xnu/trustcache-mac.bin; cp "$D/mac.conf" /var/tmp/mac.conf
-sudo sysctl -qw kernel.panic_on_oops=0; sync
-DISK=$D/mac.img bash scripts/xnulinux-boot.sh 2>&1 | tail -5
+sudo cp "$D/trustcache.bin" /lib/firmware/xnu/trustcache-mac.bin || exit 1; cp "$D/mac.conf" /var/tmp/mac.conf || exit 1
+sudo sysctl -qw kernel.panic_on_oops=0 || exit 1; sync
+DISK=$D/mac.img bash scripts/xnulinux-boot.sh 2>&1 | tail -5 || exit 1
 sleep "$W"
-sudo dmesg > /var/tmp/xnu-boot-dmesg.txt
+sudo dmesg > /var/tmp/xnu-boot-dmesg.txt || exit 1
 echo "dmesg lines: $(wc -l < /var/tmp/xnu-boot-dmesg.txt); xnu.ko loaded: $(lsmod | grep -c '^xnu ')"
 grep -a "darwin console: " /var/tmp/xnu-boot-dmesg.txt | sed 's/.*darwin console: //' | grep -av "^$" | tail -40 | cut -c1-200
 echo "--- lines worth reading"
