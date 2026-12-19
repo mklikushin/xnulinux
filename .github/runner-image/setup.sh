@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
 # Startup script for building the xnu-runner image: toolchains the Linux jobs install, plus the Actions runner.
 set -euxo pipefail
 exec > >(tee /var/log/xnu-runner-setup.log) 2>&1

@@ -30,7 +30,7 @@ jobs:
     with:
       arch: arm64
       cpus: 1
-      disk-gb: 20
+      disk-gb: 60
       minutes: 370
       hosted: ubuntu-24.04
   hosted:

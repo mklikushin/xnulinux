@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
 # xnu-runner images
 
 `runner-vm.yml` boots its VMs from the image families `xnu-runner-arm64` (C4A) and `xnu-runner-x64` (C4) in the

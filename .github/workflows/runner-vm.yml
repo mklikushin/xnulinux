@@ -46,6 +46,7 @@ on:
         type: number
         default: 8
       disk-gb:
+        description: at least 60 (the image's size)
         type: number
         default: 100
       minutes:
@@ -142,12 +143,16 @@ jobs:
 
           label=xnu-$(openssl rand -hex 16)
           vm=xnu-runner-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$(openssl rand -hex 3)
-          jit=$(curl -fsS -X POST -H "Authorization: Bearer $token" -H 'Accept: application/vnd.github+json' \
+          resp=$(curl -fsS -X POST -H "Authorization: Bearer $token" -H 'Accept: application/vnd.github+json' \
             "https://api.github.com/repos/$REPO/actions/runners/generate-jitconfig" \
-            -d "{\"name\":\"$vm\",\"runner_group_id\":1,\"labels\":[\"self-hosted\",\"$label\"],\"work_folder\":\"_work\"}" |
-            jq -r .encoded_jit_config)
+            -d "{\"name\":\"$vm\",\"runner_group_id\":1,\"labels\":[\"self-hosted\",\"$label\"],\"work_folder\":\"_work\"}")
+          jit=$(jq -r .encoded_jit_config <<< "$resp"); runner_id=$(jq -r .runner.id <<< "$resp"); unset resp
           echo "::add-mask::$jit"
           [ -n "$jit" ] && [ "$jit" != null ]
+          # a runner registered for a VM that never starts would stay listed (offline): remove it if anything below fails
+          unregister() { curl -fsS -o /dev/null -X DELETE -H "Authorization: Bearer $token" \
+            "https://api.github.com/repos/$REPO/actions/runners/$runner_id" || true; }
+          trap 'unregister; revoke' ERR
           meta=$(mktemp); printf '%s' "$jit" > "$meta"
           boot=$(mktemp); cat > "$boot" <<'BOOT'
           #!/bin/bash
@@ -168,7 +173,7 @@ jobs:
               --labels="xnu-runner=true,gh-run=${GITHUB_RUN_ID},gh-attempt=${GITHUB_RUN_ATTEMPT}" \
               --metadata=block-project-ssh-keys=true,enable-oslogin=false \
               --metadata-from-file="startup-script=$boot,jitconfig=$meta" --format='value(name)'; then
-            rm -f "$meta"; exit 1
+            rm -f "$meta"; unregister; exit 1
           fi
           rm -f "$meta"
           echo "label=$label" >> "$GITHUB_OUTPUT"
