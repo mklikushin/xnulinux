@@ -4815,7 +4815,7 @@ index a191eb3..ff1f9fc 100644
  	LOAD_KERN_STACK_TOP	dst=x1, src=x0, tmp=x2	// Get the top of the kernel stack
  	load_general_registers	x1, 2
  	set_process_dependent_keys_and_sync_context	x0, x1, x2, x3, w4
-@@ -444,3 +442,221 @@ LEXT(machine_set_current_thread)
+@@ -444,3 +442,228 @@ LEXT(machine_set_current_thread)
  
  
  /* vim: set ts=4: */
@@ -4830,7 +4830,7 @@ index a191eb3..ff1f9fc 100644
 + * linux64_el0_exception(frame) (sleh.c), which hands it to sleh_synchronous and returns to user space again.
 + */
 +#define LINUX64_EL0_BLOCK	64		// thread, SP_EL0, VBAR_EL1, x18, SCTLR_EL1
-+#define LINUX64_EL0_FRAME	(36 * 8 + 528)	// struct linux64_el0_frame (sleh.c)
++#define LINUX64_EL0_FRAME	(36 * 8)	// struct linux64_el0_frame (sleh.c)
 +
 +	.text
 +	.align 2
@@ -4849,6 +4849,7 @@ index a191eb3..ff1f9fc 100644
 +Llinux64_el0_run_el1:
 +	sub		x15, x12, #LINUX64_EL0_BLOCK
 +	str		x11, [x15, #0]
++	str		x0, [x15, #40]						// upcb, also the base used for the restore
 +	mrs		x10, SP_EL0
 +	str		x10, [x15, #8]
 +	mrs		x10, VBAR_EL1
@@ -4972,20 +4973,25 @@ index a191eb3..ff1f9fc 100644
 +	mov		x1, #0
 +Llinux64_el0_common:
 +	stp		x2, x3, [sp, #16]
-+	stp		x4, x5, [sp, #32]
-+	stp		x6, x7, [sp, #48]
-+	stp		x8, x9, [sp, #64]
-+	stp		x10, x11, [sp, #80]
-+	stp		x12, x13, [sp, #96]
-+	stp		x14, x15, [sp, #112]
++	ldr		x0, [sp, #(LINUX64_EL0_FRAME + 40)]
++	add		x0, x0, SS64_X0
++	stp		x4, x5, [x0, #32]
++	stp		x6, x7, [x0, #48]
++	stp		x8, x9, [x0, #64]
++	stp		x10, x11, [x0, #80]
++	stp		x12, x13, [x0, #96]
++	stp		x14, x15, [x0, #112]
 +	stp		x16, x17, [sp, #128]
-+	stp		x18, x19, [sp, #144]
-+	stp		x20, x21, [sp, #160]
-+	stp		x22, x23, [sp, #176]
-+	stp		x24, x25, [sp, #192]
-+	stp		x26, x27, [sp, #208]
-+	stp		x28, x29, [sp, #224]
++	stp		x18, x19, [x0, #144]
++	stp		x20, x21, [x0, #160]
++	stp		x22, x23, [x0, #176]
++	stp		x24, x25, [x0, #192]
++	stp		x26, x27, [x0, #208]
++	stp		x28, x29, [x0, #224]
 +	str		x30, [sp, #240]
++	ldp		x4, x5, [sp, #0]
++	stp		x4, x5, [x0, #0]
++	stp		x2, x3, [x0, #16]
 +	mrs		x0, SP_EL0
 +	str		x0, [sp, #248]
 +	mrs		x0, ELR_EL1
@@ -4999,7 +5005,8 @@ index a191eb3..ff1f9fc 100644
 +	str		x0, [sp, #272]
 +	mrs		x0, FAR_EL1
 +	str		x0, [sp, #280]
-+	add		x9, sp, #288						// the user's NEON/FP registers (linux64_el0_exception keeps them in uNeon)
++	ldr		x9, [sp, #(LINUX64_EL0_FRAME + 40)]
++	add		x9, x9, NS64_Q0
 +	stp		q0, q1, [x9, #0]
 +	stp		q2, q3, [x9, #32]
 +	stp		q4, q5, [x9, #64]
@@ -5939,7 +5946,7 @@ index d8f1b19..c257ecf 100644
  	return true;
  }
  
-@@ -3646,3 +3655,464 @@ sleh_panic_lockdown_should_initiate_el1_sp0_sync(uint64_t esr, uint64_t elr,
+@@ -3646,3 +3655,460 @@ sleh_panic_lockdown_should_initiate_el1_sp0_sync(uint64_t esr, uint64_t elr,
  }
  __SECURITY_STACK_DISALLOWED_POP
  #endif /* CONFIG_SPTM */
@@ -6167,12 +6174,8 @@ index d8f1b19..c257ecf 100644
 +struct linux64_el0_frame {
 +	uint64_t x[31];
 +	uint64_t sp, pc, cpsr, esr, far;
-+	uint64_t neon[64];			/* q0..q31 */
-+	uint32_t fpsr, fpcr;
-+	uint64_t pad;
 +};
-+_Static_assert(__builtin_offsetof(struct linux64_el0_frame, neon) == 288, "linux64_el0_frame layout");
-+_Static_assert(sizeof(struct linux64_el0_frame) == 36 * 8 + 528, "linux64_el0_frame size");
++_Static_assert(sizeof(struct linux64_el0_frame) == 36 * 8, "linux64_el0_frame size");
 +
 +static void __attribute__((noreturn))
 +linux64_el0_dispatch(const uint64_t x[31], uint64_t sp, uint64_t pc, uint64_t cpsr_raw, uint64_t esr, uint64_t far)
@@ -6211,12 +6214,16 @@ index d8f1b19..c257ecf 100644
 +	{
 +		arm_saved_state64_t *s64 = saved_state64(ss);
 +		uint32_t cpsr = (uint32_t)cpsr_raw & ~(uint32_t)0x3c0;
-+		for (unsigned i = 0; i < 29; i++) {
-+			if (i != 16 && i != 17) {
-+				s64->x[i] = x[i];
++		/* The EL1 vector already saved ordinary registers into upcb. Both paths
++		 * keep LR and x16/x17 separate until the state is signed below. */
++		if (linux64_el0) {
++			for (unsigned i = 0; i < 29; i++) {
++				if (i != 16 && i != 17) {
++					s64->x[i] = x[i];
++				}
 +			}
++			s64->fp = x[29];
 +		}
-+		s64->fp = x[29];
 +		s64->sp = sp;
 +#if HAS_APPLE_PAC
 +		uint64_t intr = ml_pac_safe_interrupts_disable();
@@ -6327,10 +6334,6 @@ index d8f1b19..c257ecf 100644
 +void
 +linux64_el0_exception(struct linux64_el0_frame *f)
 +{
-+	arm_neon_saved_state_t *ns = current_thread()->machine.uNeon;
-+	memcpy(&ns->ns_64.v.q[0], f->neon, sizeof(f->neon));
-+	ns->ns_64.fpsr = f->fpsr;
-+	ns->ns_64.fpcr = f->fpcr;
 +	linux64_el0_dispatch(f->x, f->sp, f->pc, f->cpsr, f->esr, f->far);
 +}
 +
