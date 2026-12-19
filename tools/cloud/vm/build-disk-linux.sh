@@ -305,7 +305,7 @@ for s in $STAGES; do
   "check_$s" || { err "stage $s ran but its check does not pass; see $WORK/logs/$s.log"; exit 1; }
   say "$s: done in $(( $(date +%s) - t0 )) s"
 done
-if check_finish && check_stage; then
+if [[ " $RUN " == *" finish "* ]] && check_finish && check_stage; then
   say "disk ready in $OUT:"
   ls -ls "$OUT/mac.img" "$OUT/mac.conf" "$OUT/trustcache.bin"
   say "boot it with: bash $HERE/boot-image.sh $OUT 100"
