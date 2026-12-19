@@ -354,7 +354,6 @@ private:
     uint64_t fFrames;
     uint64_t fMainLayerShape;         // bring-up: main desktop surface geometry/format, logged only on mode/format change
     uint64_t fCursorLayerShape;       // bring-up: cursor surface geometry/format, logged only when cursor size/format changes
-    uint64_t fLastLit, fLastCenter;   // bring-up: lit pixels and centre pixel of the last frame shown
     uint64_t fTicks, fDropped, fReported;   // swap_begin_gated runs, swaps dropped, fSubmitted + fFrames + fDropped + fStalled at the last report
     uint64_t fWaitFailures;                 // diagnostic: swap_wait calls that failed (WindowServer's display readiness)
     uint64_t fWaitReleased;                 // swap_wait calls answered for the swap on screen (swap_wait)
@@ -1822,7 +1821,7 @@ void XnuDisplay::copySurface(IOSurface *surface, bool refresh, const Underlay *u
     if (under && (format != kFormatBGRA || !viewUnderlay(*under, view, copyWidth, copyHeight)))
         under = nullptr;
     uint64_t lit = 0, raw = 0, center = 0;
-    bool sample = !refresh;   // bring-up: the first frames and every 50th are logged, the last one goes into the periodic report
+    const bool sample = !refresh && format != kFormatBGRA && (fFrames <= 8 || fFrames % 50 == 0);
     if (format == kFormatBGRA && !under) {
         const uint64_t copyRowBytes = copyWidth * 4;
         const uint8_t *srcBase = bytes + base;
@@ -1933,9 +1932,7 @@ void XnuDisplay::copySurface(IOSurface *surface, bool refresh, const Underlay *u
         fCopyMaxNs = ns;
     if (refresh)
         return;
-    fLastLit = lit;
-    fLastCenter = center;
-    if (format != kFormatBGRA && (fFrames <= 8 || fFrames % 50 == 0))
+    if (sample)
         IOLog("XnuDisplay: frame %llu: %llu pixels lit, %llu nonzero, centre %#llx\n", fFrames, lit, raw, center);
 }
 
