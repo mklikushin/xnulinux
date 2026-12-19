@@ -455,6 +455,49 @@ static int test3_HandlersOneAtATimeInOrder(id<MTLDevice> dev) {
     return 0;
 }
 
+// A later read in the same command buffer must see the blit, including the
+// preserved part of a destination that the CPU initialized through IOSurface.
+static int surfaceBlit(id<MTLDevice> dev, bool whole) {
+    NSDictionary *props = @{ (id)kIOSurfaceWidth: @16, (id)kIOSurfaceHeight: @1,
+        (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @(0x42475241u) };
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    if (!surface) return 1;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:16 height:1 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> dst = [dev newTextureWithDescriptor:td iosurface:surface plane:0];
+    id<MTLTexture> src = [dev newTextureWithDescriptor:td];
+    id<MTLTexture> readback = [dev newTextureWithDescriptor:td];
+    IOSurfaceLock(surface, 0, nullptr);
+    memset(IOSurfaceGetBaseAddress(surface), 0x55, 64);
+    IOSurfaceUnlock(surface, 0, nullptr);
+    CFRelease(surface);
+    if (!src || !dst || !readback) return 1;
+    uint32_t px[16];
+    memset(px, 0xaa, sizeof(px));
+    [src replaceRegion:MTLRegionMake2D(0, 0, 16, 1) mipmapLevel:0 withBytes:px bytesPerRow:64];
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
+    if (whole) [enc copyFromTexture:src toTexture:dst];
+    else [enc copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(8, 1, 1) toTexture:dst destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [enc copyFromTexture:dst toTexture:readback];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    memset(px, 0, sizeof(px));
+    [readback getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(0, 0, 16, 1) mipmapLevel:0];
+    for (int i = 0; i < 16; i++) {
+        if (px[i] != (whole || i < 8 ? 0xaaaaaaaau : 0x55555555u)) {
+            fprintf(stderr, "FAIL IOSurface blit whole=%d pixel %d: %08x\n", whole, i, px[i]);
+            return 1;
+        }
+    }
+    return cb.status != MTLCommandBufferStatusCompleted;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     @autoreleasepool {
@@ -464,6 +507,8 @@ int main(int argc, char **argv) {
         if (!dev) return 1;
         printf("Device: %s\n", dev.name.UTF8String);
         int rc = 0;
+        rc |= surfaceBlit(dev, true);
+        rc |= surfaceBlit(dev, false);
         rc |= test1_PresentDrawable(dev);
         rc |= test2_EnqueueOrder(dev);
         rc |= test3_HandlersOneAtATimeInOrder(dev);

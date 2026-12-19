@@ -2365,24 +2365,38 @@ static bool xcmCommandBufferSubmitted(id cmdBuf) {
         so.x, so.y, so.z, sz.width, sz.height, sz.depth, ((XcmTexture *)dst)->_handle, ds, dl, do_.x, do_.y, do_.z);
 }
 // Source and destination of a texture copy
-- (BOOL)copyTakes:(id<MTLTexture>)src to:(id<MTLTexture>)dst {
+- (BOOL)copyTakes:(id<MTLTexture>)src to:(id<MTLTexture>)dst whole:(BOOL)whole {
     if (!_handle || !src || !dst || ![(id)src isKindOfClass:[XcmTexture class]] || ![(id)dst isKindOfClass:[XcmTexture class]]) return NO;
     [_cmdBuf retainResource:src]; [_cmdBuf retainResource:dst];
     [(XcmTexture *)src syncFromIOSurfaceIfNeeded];
-    if (((XcmTexture *)dst)->_iosurface) {
-        [(XcmTexture *)dst syncFromIOSurfaceIfNeeded];   // the copy may cover a part; the write-back covers all
-        [_cmdBuf markDirtyIOSurfaceTexture:(XcmTexture *)dst];
+    XcmTexture *from = (XcmTexture *)src, *to = (XcmTexture *)dst;
+    if (to->_iosurface) {
+        bool overwrite = whole && from->_handle && to->_handle && from->_handle != to->_handle &&
+            !from->_parent && !to->_parent && !from->_buffer && !to->_buffer &&
+            !to->_iosurfaceIsYCbCrBacking && !to->_iosurfaceInPlace &&
+            (!from->_iosurface || IOSurfaceGetID(from->_iosurface) != IOSurfaceGetID(to->_iosurface)) &&
+            from->_textureType == MTLTextureType2D && to->_textureType == MTLTextureType2D &&
+            from->_pixelFormat == to->_pixelFormat && from->_width == to->_width && from->_height == to->_height &&
+            from->_mipLevels == 1 && to->_mipLevels == 1 && from->_sampleCount == 1 && to->_sampleCount == 1 &&
+            from->_arrayLength == 1 && to->_arrayLength == 1;
+        if (overwrite) {
+            id writer = xcmIOSurfaceWriterThrough(to->_iosurface, to);
+            if (!writer || xcmCommandBufferFlushedIOSurfaces(writer)) xcmFlushIOSurfaceWriter(to->_iosurface);
+        } else {
+            [to syncFromIOSurfaceIfNeeded];
+        }
+        [_cmdBuf markDirtyIOSurfaceTexture:to];
     }
     return YES;
 }
 - (void)copyFromTexture:(id<MTLTexture>)src toTexture:(id<MTLTexture>)dst {
-    if (![self copyTakes:src to:dst]) return;
+    if (![self copyTakes:src to:dst whole:YES]) return;
     xm2v_blit_encoder_copy_texture(_handle, ((XcmTexture *)src)->_handle, ((XcmTexture *)dst)->_handle);
 }
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
               toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
              sliceCount:(NSUInteger)sliceCount levelCount:(NSUInteger)levelCount {
-    if (![self copyTakes:src to:dst]) return;
+    if (![self copyTakes:src to:dst whole:NO]) return;
     xm2v_blit_encoder_copy_texture_slices(_handle, ((XcmTexture *)src)->_handle, ss, sl, ((XcmTexture *)dst)->_handle, ds, dl,
         sliceCount, levelCount);
 }
