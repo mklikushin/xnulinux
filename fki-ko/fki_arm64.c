@@ -671,9 +671,11 @@ void fki_arch_linux_runs(void (*fn)(void *), void *arg)
 {
 	unsigned long daif = read_sysreg(daif);
 	unsigned long sp = current_stack_pointer;
-	int cpu = smp_processor_id();
+	int cpu = raw_smp_processor_id();
 
-	if (on_task_stack(current, sp, 1))
+	/* An IRQ or nested callback may have an outer alternate stack frame live. */
+	if (in_interrupt() || on_task_stack(current, sp, 1) ||
+	    sp - (unsigned long)fki_alt_stack[cpu] < THREAD_SIZE)
 		fn(arg);
 	else
 		fki_run_on_stack(fn, arg, (char *)fki_alt_stack[cpu] + THREAD_SIZE);
