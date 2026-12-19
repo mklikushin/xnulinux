@@ -138,38 +138,53 @@ jobs:
           [ -z "$changed" ] || { echo "kernel-side changes:"; echo "$changed"; }
       - name: xnu.ko's loader in user space (AddressSanitizer)
         run: xnu-ko/test/run.sh
-      - name: Room for the kernel build
+      - name: Authenticate build cache (WIF)
+        id: cache_auth
+        if: >-
+          steps.what.outputs.kc == '1' &&
+          vars.XNU_CACHE_BUCKET != '' &&
+          vars.XNU_CACHE_WIF_PROVIDER != '' &&
+          vars.XNU_CACHE_WRITER_SA != ''
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
+        with:
+          workload_identity_provider: ${{ vars.XNU_CACHE_WIF_PROVIDER }}
+          service_account: ${{ vars.XNU_CACHE_WRITER_SA }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/devstorage.read_write
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Kernel collection (reuse prebuilt or build with GCS cache)
+        id: kc_build
         if: steps.what.outputs.kc == '1'
+        env:
+          XNU_CACHE_BUCKET: ${{ vars.XNU_CACHE_BUCKET }}
+          XNU_CACHE_WRITE: 1
+          GCS_ACCESS_TOKEN: ${{ steps.cache_auth.outputs.access_token }}
+          XNU_ASSERTIONS: 0
+          AMFI_PLATFORM: 27
+          BUILD_APPLE_KC: 1
+          FORCE_KC: ${{ inputs.kernel || false }}
+          KC_OUT_TAR: ${{ runner.temp }}/up/kc.tar.gz
+          BUILD_LOG: ${{ runner.temp }}/build.log
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache &
-          sudo apt-get update -qq && sudo apt-get install -y -qq lzfse >/dev/null
-          wait; df -h / | tail -1
-      - name: XNU kernel (scripts/vm-xnu-build.sh, XNU_ASSERTIONS=0 as in the image)
-        if: steps.what.outputs.kc == '1'
-        run: |
-          sudo mkdir -p /lib/firmware/xnu
-          XNU_ASSERTIONS=0 scripts/vm-xnu-build.sh > "$RUNNER_TEMP/build.log" 2>&1 || { tail -80 "$RUNNER_TEMP/build.log"; exit 1; }
-          grep -E '^(applied|kernel:|collection:)|kext .* failed' "$RUNNER_TEMP/build.log" || true
-          if grep -E 'kext .* failed to build' "$RUNNER_TEMP/build.log"; then exit 1; fi
-      - name: Kernel collection with Apple's kexts (macOS 27.3 kernelcache from Apple)
-        if: steps.what.outputs.kc == '1'
-        run: |
-          url=$(python3 -c 'import json; print(json.load(open("scripts/apple-kc/macos.json"))["ipsw"])')
-          mkdir -p ~/w/dvm/out/kc
-          python3 scripts/apple-kc/im4p.py "$url" ~/w/dvm/out/kc/kc27.bin
-          XNU_ASSERTIONS=0 AMFI_PLATFORM=27 scripts/vm-xnu-rebuild.sh > "$RUNNER_TEMP/rebuild.log" 2>&1 ||
-            { tail -60 "$RUNNER_TEMP/rebuild.log"; exit 1; }
-          grep -E '^(wrote|kernel:|collection:)|vtable check' "$RUNNER_TEMP/rebuild.log" || true
-          test -s /lib/firmware/xnu/kc.bin && test -s /lib/firmware/xnu/kernel.macho
-          [ /lib/firmware/xnu/kc.bin -nt "$RUNNER_TEMP/build.log" ] || { echo "kc.bin is older than this build"; exit 1; }
-          sha256sum /lib/firmware/xnu/kc.bin /lib/firmware/xnu/kernel.macho
+          tok=""
+          trap '[ -z "$tok" ] || rm -f "$tok"' EXIT
+          if [ -n "$GCS_ACCESS_TOKEN" ]; then
+            umask 077
+            tok=$(mktemp "$RUNNER_TEMP/gcs-tok.XXXXXX")
+            printf '%s' "$GCS_ACCESS_TOKEN" > "$tok"
+            export GCS_TOKEN_FILE="$tok"
+          fi
+          bash scripts/ci/xnu-cache-build.sh
       - name: Pack
         env:
           KC: ${{ steps.what.outputs.kc }}
         run: |
           mkdir -p "$RUNNER_TEMP/up"
           git archive --format=tar.gz -o "$RUNNER_TEMP/up/src.tar.gz" HEAD
-          [ "$KC" != 1 ] || sudo tar -czf "$RUNNER_TEMP/up/kc.tar.gz" -C /lib/firmware/xnu kc.bin kernel.macho
+          if [ "$KC" = 1 ] && [ ! -s "$RUNNER_TEMP/up/kc.tar.gz" ]; then
+            sudo tar -czf "$RUNNER_TEMP/up/kc.tar.gz" -C /lib/firmware/xnu kc.bin kernel.macho
+          fi
           ls -la "$RUNNER_TEMP/up"
       - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
         with:

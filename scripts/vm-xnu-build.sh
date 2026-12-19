@@ -15,8 +15,19 @@ P7ZIP=; apt-cache policy p7zip-full 2>/dev/null | grep -q 'Candidate: [0-9]' && 
 sudo -E apt-get install -y -qq build-essential autoconf automake libtool pkg-config git python3 python3-yaml python3-packaging \
   cmake ninja-build meson bison flex m4 unifdef tcsh pax libbsd-dev uuid-dev libssl-dev zlib1g-dev cpio xz-utils zstd llvm-21 clang-21 lld-21 \
   libmd-dev linux-headers-$(uname -r) 7zip $P7ZIP >/dev/null
+JOBS=${JOBS:-$(nproc 2>/dev/null || echo 12)}
 mkdir -p ~/w && cd ~/w
-[ -d dvm ] || git clone -q https://github.com/Droid-VM/macOS-DroidVM dvm
+if [ "${XNU_SKIP_TOOLCHAIN:-0}" = 1 ]; then
+  [ -x ~/w/dvm/toolchains/linux/bin26/target-clang ] && [ -d ~/w/dvm/out/k27/xnu ] || {
+    echo "XNU_SKIP_TOOLCHAIN=1: ~/w/dvm toolchain tree is missing" >&2; exit 1
+  }
+  bash "$POC"/scripts/vm-xnu-rebuild.sh
+  exit 0
+fi
+if [ ! -d dvm ]; then
+  git clone -q https://github.com/Droid-VM/macOS-DroidVM dvm
+  [ -z "${DVM_REV:-}" ] || git -C dvm checkout -q "$DVM_REV"
+fi
 cd dvm
 python3 - <<'PY'
 p='scripts/setup-env.py'; s=open(p).read()
@@ -44,7 +55,7 @@ patch_cctools() {
     grep -n -B3 'thread_state_data_t\[' "$T"
   done
 }
-python3 scripts/setup-env.py toolchain --jobs 12
+python3 scripts/setup-env.py toolchain --jobs "$JOBS"
 patch_cctools
 # libclang_rt.cc_kext comes from the CLTools package (unpacked only; Darling is not needed for it)
 A=toolchains/linux/appleclang; mkdir -p $A
@@ -58,7 +69,11 @@ D=out/k27/xnu/SETUP/decomment/decomment.c
 sed -i -E 's/^([[:space:]]*)char([[:space:]]+bufchar;)/\1int\2/' $D
 grep -qE '^[[:space:]]*int[[:space:]]+bufchar;' $D || { echo "decomment.c: no int bufchar after the patch" >&2; exit 1; }
 rm -f out/x12377/build/xnu/hdrs-obj/SETUP/decomment/decomment
-python3 scripts/setup-env.py x12377 --jobs 12
+python3 scripts/setup-env.py x12377 --jobs "$JOBS"
+if [ "${XNU_TOOLCHAIN_ONLY:-0}" = 1 ]; then
+  echo "toolchain ready in ~/w/dvm (XNU_TOOLCHAIN_ONLY=1)"
+  exit 0
+fi
 # the first kernel build is the rebuild's: xnu-patches and xnulinux's corecrypto go into the tree before anything of it
 # is compiled (XNU's own corecrypto never is)
 bash "$POC"/scripts/vm-xnu-rebuild.sh
