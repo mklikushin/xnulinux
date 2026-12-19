@@ -44,36 +44,26 @@ index b5a9791..44f52d0 100644
  						/*
  						 * Not with preemption off (a spinlock held): Linux may reschedule this CPU's thread
  						 * away for as long as it likes, and every other CPU spins on the lock until XNU's
-@@ -1458,6 +1461,9 @@ linux64_spin_relax(void)
- 	}
- }
- 
-+/* A CPU that is idle and still polling its pending word before it asks the host to sleep (osfmk/arm64/cpu.c) */
-+unsigned int linux64_idle_polling[LINUX64_CPU_SLOTS * 16];
-+
- void
- linux64_ipi_take(void)
- {
-@@ -1482,7 +1488,11 @@ linux64_cpu_signal(unsigned int cpu)
+@@ -1482,7 +1485,11 @@ linux64_cpu_signal(unsigned int cpu)
  		return;
  	}
  	mpidr = target->cpu_phys_id;
 -	os_atomic_store(&linux64_ipi_pending[LINUX64_CPU_SLOT(mpidr) * LINUX64_IPI_STRIDE], 1, release);
 +	os_atomic_store(&linux64_ipi_pending[LINUX64_CPU_SLOT(mpidr) * LINUX64_IPI_STRIDE], 1, seq_cst);
 +	os_atomic_thread_fence(seq_cst);	/* the pending word before the target's polling flag: pairs with linux64_cpu_idle */
-+	if (os_atomic_load(&linux64_idle_polling[LINUX64_CPU_SLOT(mpidr) * 16], seq_cst)) {
++	if (os_atomic_load(&LINUX64_SLOT_WORD(LINUX64_CPU_SLOT(mpidr), LINUX64_SLOT_IDLE_POLLING), seq_cst)) {
 +		return;		/* idle and watching its pending word (linux64_cpu_idle): no call into the host, no wakeup there */
 +	}
  	linux64_call2(LINUX64_CALL_IPI, mpidr, 0);
  }
- 
+
 diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 index 91f6577..ba7ed6a 100644
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
-@@ -505,32 +505,91 @@ wfe_to_deadline_or_interrupt(uint32_t cid, uint64_t wfe_deadline, cpu_data_t *cd
+@@ -505,32 +505,90 @@ wfe_to_deadline_or_interrupt(uint32_t cid, uint64_t wfe_deadline, cpu_data_t *cd
  }
- 
+
  /*
 - * LINUX64 (xnulinux): hosted, idle goes straight to the host, which runs Linux until XNU's next timer deadline and
 - * comes back; the due timer is then delivered here as its interrupt would be. No WFE/WFI and no timer interrupt of
@@ -90,7 +80,6 @@ index 91f6577..ba7ed6a 100644
 + * linux64_idle_poll_us, 200 by default; 0 turns polling off) when the host's sleep is ended early by another CPU, and
 + * halves, down to nothing, when a sleep outlasts it; a CPU that is idle for long does not poll.
   */
-+extern unsigned int linux64_idle_polling[LINUX64_CPU_SLOTS * 16];
 +static uint64_t linux64_idle_poll[LINUX64_CPU_SLOTS];	/* each CPU's window, in timebase ticks */
 +
 +static uint64_t
@@ -118,7 +107,7 @@ index 91f6577..ba7ed6a 100644
 +	uint64_t max = linux64_idle_poll_max(), window = linux64_idle_poll[slot];
 +	bool timer = deadline != 0 && deadline != EndOfAllTime;
 +	bool signaled = false;
- 
+
  	linux64_count(LINUX64_CTR_CPU_IDLE);
 -	if (deadline == 0 || deadline == EndOfAllTime) {
 -		ns = NSEC_PER_MSEC;	/* no timer armed: check the run queue again in 1 ms */
@@ -137,14 +126,14 @@ index 91f6577..ba7ed6a 100644
 +		if (timer && deadline < end) {
 +			end = deadline;
 +		}
-+		os_atomic_store(&linux64_idle_polling[slot * 16], 1, seq_cst);
++		os_atomic_store(&LINUX64_SLOT_WORD(slot, LINUX64_SLOT_IDLE_POLLING), 1, seq_cst);
 +		/* Poll the IPI and timer, and check for a pending host interrupt if running at EL1. */
 +		while (!os_atomic_load(&linux64_ipi_pending[slot * LINUX64_IPI_STRIDE], relaxed) &&
 +		    (linux64_el0 || !(__builtin_arm_rsr64("ISR_EL1") & 0xc0)) &&
 +		    (now = mach_absolute_time()) < end) {
 +			__builtin_arm_yield();
 +		}
-+		os_atomic_store(&linux64_idle_polling[slot * 16], 0, seq_cst);
++		os_atomic_store(&LINUX64_SLOT_WORD(slot, LINUX64_SLOT_IDLE_POLLING), 0, seq_cst);
 +		os_atomic_thread_fence(seq_cst);	/* the flag before the pending word: pairs with linux64_cpu_signal */
 +		signaled = os_atomic_load(&linux64_ipi_pending[slot * LINUX64_IPI_STRIDE], seq_cst) != 0;
 +	}

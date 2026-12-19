@@ -54,11 +54,22 @@ linux64_cpu_slot(void)
 	return LINUX64_CPU_SLOT(mpidr);
 }
 
-/* Each CPU's interrupt-enable state: hardware interrupts stay masked while XNU runs; this flag is the virtual one */
-extern unsigned int linux64_vint[LINUX64_CPU_SLOTS * 16];
-#define LINUX64_VINT linux64_vint[linux64_cpu_slot() * 16]
-/* Each CPU's pending inter-processor interrupt (set by the sender, taken where XNU's interrupts are enabled again) */
-extern unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS * LINUX64_IPI_STRIDE];
+/*
+ * Each CPU slot's hot flags share one 64-byte cache line in linux64_ipi_pending[] (stride LINUX64_IPI_STRIDE):
+ *   [0] pending IPI (set by sender or xnu.ko via _linux64_ipi_pending, taken where XNU's interrupts are enabled again)
+ *   [1] virtual interrupt-enable flag (hardware interrupts stay masked while XNU runs)
+ *   [2] idle-polling flag (1 while this CPU polls its pending word before calling LINUX64_CALL_IDLE)
+ *   [3] paravirtual ticket-lock kick word (hvg_hc_wait_for_kick / hvg_hc_kick_cpu)
+ * Keeping all four in one 64-byte line per slot prevents cross-CPU false sharing without overflowing
+ * the kernel collection's __DATA budget.
+ */
+#define LINUX64_SLOT_IPI          0
+#define LINUX64_SLOT_VINT         1
+#define LINUX64_SLOT_IDLE_POLLING 2
+#define LINUX64_SLOT_PV_KICKED    3
+extern unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS * LINUX64_IPI_STRIDE] __attribute__((aligned(64)));
+#define LINUX64_SLOT_WORD(slot, field) (linux64_ipi_pending[(slot) * LINUX64_IPI_STRIDE + (field)])
+#define LINUX64_VINT LINUX64_SLOT_WORD(linux64_cpu_slot(), LINUX64_SLOT_VINT)
 /* The host's events not taken yet (LINUX64_EVENT_*): or'ed in by the host with the boot CPU's pending word, both atomically */
 extern unsigned int linux64_host_events;
 /* Host-to-guest network RX interrupt flag (set by xnu.ko on fki_net_xmit; delivered to wake XnuEthernet) */

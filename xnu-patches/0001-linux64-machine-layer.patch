@@ -1988,8 +1988,8 @@ index ac1713e..6c10f36 100644
 +unsigned int linux64_el0_caps;
 +const unsigned int linux64_abi_version = LINUX64_ABI_VERSION;
 +unsigned int linux64_host_abi_version;
-+unsigned int linux64_vint[LINUX64_CPU_SLOTS * 16];
-+unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS * LINUX64_IPI_STRIDE];
++unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS * LINUX64_IPI_STRIDE] __attribute__((aligned(64)));
++_Static_assert(LINUX64_IPI_STRIDE * sizeof(unsigned int) == 64, "linux64_ipi_pending cache line");
 +unsigned long linux64_dbg[LINUX64_DBG_ROWS * LINUX64_NCOUNTERS];
 +
 +void linux64_el0_icache_flush(unsigned long va, unsigned long size);
@@ -2325,7 +2325,7 @@ index b65f76c..b5a9791 100644
 +		 */
 +		if (linux64_hook) {
 +			unsigned int slot = linux64_cpu_slot();
-+			boolean_t was = linux64_vint[slot * 16] ? TRUE : FALSE;
++			boolean_t was = LINUX64_SLOT_WORD(slot, LINUX64_SLOT_VINT) ? TRUE : FALSE;
 +			if (enable && !was) {
 +				/*
 +				 * Kernel code that runs long without going to user space or idle never sees a host interrupt
@@ -2362,9 +2362,9 @@ index b65f76c..b5a9791 100644
 +					}
 +				}
 +				/* ast_taken_kernel may have switched this thread out: it can be back on another CPU */
-+				linux64_vint[linux64_cpu_slot() * 16] = 1;
++				LINUX64_VINT = 1;
 +			} else if (!enable) {
-+				linux64_vint[slot * 16] = 0;
++				LINUX64_SLOT_WORD(slot, LINUX64_SLOT_VINT) = 0;
 +			}
 +			return was;
 +		}
@@ -2408,10 +2408,10 @@ index b65f76c..b5a9791 100644
 +	 * waiting for exactly that (a cross-call's acknowledgment) before it lets go of what this one spins on. Take a
 +	 * pending one here as the FIQ would, interrupts off around the handler; no AST, no context switch.
 +	 */
-+	if (linux64_vint[slot * 16] && getCpuDatap()->cpu_int_state == NULL) {
-+		linux64_vint[slot * 16] = 0;
++	if (LINUX64_SLOT_WORD(slot, LINUX64_SLOT_VINT) && getCpuDatap()->cpu_int_state == NULL) {
++		LINUX64_SLOT_WORD(slot, LINUX64_SLOT_VINT) = 0;
 +		linux64_ipi_take();
-+		linux64_vint[slot * 16] = 1;
++		LINUX64_SLOT_WORD(slot, LINUX64_SLOT_VINT) = 1;
 +	}
 +}
 +

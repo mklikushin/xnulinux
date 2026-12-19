@@ -122,9 +122,9 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 index 0867654..6c31f0a 100644
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
-@@ -557,14 +557,15 @@ linux64_cpu_idle(cpu_data_t *cpu_data_ptr)
+@@ -556,14 +556,15 @@ linux64_cpu_idle(cpu_data_t *cpu_data_ptr)
  		}
- 		os_atomic_store(&linux64_idle_polling[slot * 16], 1, seq_cst);
+ 		os_atomic_store(&LINUX64_SLOT_WORD(slot, LINUX64_SLOT_IDLE_POLLING), 1, seq_cst);
  		/* Poll the IPI and timer, and check for a pending host interrupt if running at EL1. */
 -		while (!os_atomic_load(&linux64_ipi_pending[slot * LINUX64_IPI_STRIDE], relaxed) &&
 -		    (linux64_el0 || !(__builtin_arm_rsr64("ISR_EL1") & 0xc0)) &&
@@ -134,14 +134,14 @@ index 0867654..6c31f0a 100644
  		    (now = mach_absolute_time()) < end) {
  			__builtin_arm_yield();
  		}
- 		os_atomic_store(&linux64_idle_polling[slot * 16], 0, seq_cst);
+ 		os_atomic_store(&LINUX64_SLOT_WORD(slot, LINUX64_SLOT_IDLE_POLLING), 0, seq_cst);
  		os_atomic_thread_fence(seq_cst);	/* the flag before the pending word: pairs with linux64_cpu_signal */
 -		signaled = os_atomic_load(&linux64_ipi_pending[slot * LINUX64_IPI_STRIDE], seq_cst) != 0;
 +		signaled = os_atomic_load(&linux64_ipi_pending[slot * LINUX64_IPI_STRIDE], seq_cst) != 0 || (cpu_data_ptr->cpu_number == 0 && os_atomic_load(&linux64_net_rx_irq, seq_cst) != 0);
  	}
  	if (!signaled) {
  		uint64_t ns = 0;	/* a timer already due: no sleep, only let Linux take its interrupts */
-@@ -589,6 +591,9 @@ linux64_cpu_idle(cpu_data_t *cpu_data_ptr)
+@@ -588,6 +590,9 @@ linux64_cpu_idle(cpu_data_t *cpu_data_ptr)
  	cpu_data_ptr->cpu_decrementer = -1;
  	rtclock_intr(FALSE);
  	linux64_ipi_take();		/* what ended the wait early, if it was another CPU */
