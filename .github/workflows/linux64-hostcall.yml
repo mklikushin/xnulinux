@@ -4,7 +4,9 @@
 # arm64 with a hook that returns with v0-v31 changed. Linux (gcc) and macOS (clang).
 name: linux64-hostcall
 on:
+  workflow_dispatch:
   push:
+    branches: [main]
     paths:
       - .github/workflows/linux64-hostcall.yml
       - tests/xnu-patches/hostcall*
@@ -24,7 +26,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm, macos-latest]
+        # the macOS leg runs after the merge (push to main) and on request, not for each pull request: GitHub gives
+        # an account only a few macOS runners at once
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04-arm"]' || '["ubuntu-24.04-arm","macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

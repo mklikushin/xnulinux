@@ -4,6 +4,7 @@
 name: kclink
 on:
   push:
+    branches: [main]   # a branch is checked by its pull request
   pull_request:
 permissions:
   contents: read
