@@ -260,7 +260,7 @@ struct linux64_disk_sg_req {
  * an XNU CPU never blocks in Linux disk I/O or vfs_fsync (which would starve cross-CPU IPIs such as SIGPdebug).
  * On completion the host raises LINUX64_EVENT_DISK; XNU reaps the result (and read bytes) via _COMPLETE.
  */
-#define LINUX64_DISK_ASYNC_MAX (128 * 1024)
+#define LINUX64_DISK_ASYNC_MAX (1024 * 1024)
 
 enum {
 	LINUX64_DISK_OP_READ  = 0,
