@@ -148,6 +148,7 @@ long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 of
 	memcpy(buf, (const char *)host_in + off, len);
 	return (long)len;
 }
+static int host_read_error;
 static unsigned char host_disk_buf[4096];
 long fki_file_sync(void *file) { host_syncs++; return host_sync; }
 long fki_file_rw_direct_pages(void *file, void *dio_file, int write, void *xnu_buf,
@@ -164,6 +165,7 @@ long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off)
 		return -22;
 	}
 	if (!file || off + len > sizeof(host_disk_buf)) return -5;
+	if (host_read_error) return host_read_error;
 	memcpy(buf, host_disk_buf + off, len);
 	return (long)len;
 }
@@ -1275,6 +1277,16 @@ static void disk_async_in_run(void)
 	q = (struct linux64_disk_op){ .slot = wslot, .result = 1 };
 	xnu_hook(LINUX64_CALL_DISK_COMPLETE, (unsigned long)&q, 0);
 	CK(q.result == 14, "async write result: %lld, not 14", (long long)q.result);
+
+	/* A worker's terminal -EAGAIN must not send the guest back to a freed slot. */
+	q = (struct linux64_disk_op){ .op = LINUX64_DISK_OP_READ, .off = 64, .len = 14, .buf = rbuf };
+	xnu_hook(LINUX64_CALL_DISK_SUBMIT, (unsigned long)&q, 0);
+	host_read_error = -11;
+	CK(q.result == 0 && dk_worker_step() == 1, "async error read submit/step failed");
+	host_read_error = 0;
+	xnu_hook(LINUX64_CALL_DISK_COMPLETE, (unsigned long)&q, 0);
+	CK(q.result == -5, "worker EAGAIN returned %lld instead of EIO", (long long)q.result);
+	CK(disk_async_complete(&q) == -22, "failed read was not reaped");
 
 	/* Read back the bytes through the async path. */
 	q = (struct linux64_disk_op){ .op = LINUX64_DISK_OP_READ, .off = 64, .len = 14, .buf = rbuf, .result = 1 };
