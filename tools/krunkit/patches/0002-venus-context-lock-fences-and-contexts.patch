@@ -1,0 +1,240 @@
+From: xnulinux <xnulinux@local>
+Subject: [PATCH] venus_context: synchronize fence lists and context list under async fence callbacks
+
+slp/virglrenderer 0.10.4e-krunkit enables VKR_RENDERER_ASYNC_FENCE_CB so
+vkr-queue-* threads invoke venus_state_cb_retire_fence concurrently with
+libkrun's virtio-gpu worker thread, but left timeline_mutex and
+free_fences_mutex commented out and left the global contexts list unlocked.
+Under concurrent GPU process churn this corrupts ctx->free_fences and aborts
+krunkit in venus_context_destroy() with libmalloc
+POINTER_BEING_FREED_WAS_NOT_ALLOCATED (SIGABRT).
+
+Restore timeline_mutex and free_fences_mutex as leaf locks, guard the global
+contexts list with contexts_mutex, and free any unretired timeline fences in
+venus_context_destroy().
+
+---
+diff --git a/src/venus_context.c b/src/venus_context.c
+index 33559c9..b5ec411 100644
+--- a/src/venus_context.c
++++ b/src/venus_context.c
+@@ -15,6 +15,7 @@ struct venus_fence {
+    struct list_head head;
+ };
+ 
++static mtx_t contexts_mutex;
+ struct list_head contexts;
+ 
+ static inline void
+@@ -174,16 +175,12 @@ venus_context_alloc_fence(struct venus_context *ctx)
+ {
+    struct venus_fence *fence = NULL;
+ 
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_lock(&ctx->free_fences_mutex);
+-
++   mtx_lock(&ctx->free_fences_mutex);
+    if (!list_is_empty(&ctx->free_fences)) {
+       fence = list_first_entry(&ctx->free_fences, struct venus_fence, head);
+       list_del(&fence->head);
+    }
+-
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_unlock(&ctx->free_fences_mutex);
++   mtx_unlock(&ctx->free_fences_mutex);
+ 
+    return fence ? fence : malloc(sizeof(*fence));
+ }
+@@ -191,13 +188,9 @@ venus_context_alloc_fence(struct venus_context *ctx)
+ static void
+ venus_context_free_fence(struct venus_context *ctx, struct venus_fence *fence)
+ {
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_lock(&ctx->free_fences_mutex);
+-
++   mtx_lock(&ctx->free_fences_mutex);
+    list_add(&fence->head, &ctx->free_fences);
+-
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_unlock(&ctx->free_fences_mutex);
++   mtx_unlock(&ctx->free_fences_mutex);
+ }
+ 
+ #if 0
+@@ -212,19 +205,23 @@ static void
+ venus_context_retire_fences_internal(struct venus_context *ctx, uint32_t ring_idx, uint32_t seqno)
+ {
+    struct venus_timeline *timeline = &ctx->timelines[ring_idx];
++   struct list_head retired;
++   list_inithead(&retired);
+ 
++   mtx_lock(&ctx->timeline_mutex);
+    timeline->cur_seqno = seqno;
+-   //timeline->cur_seqno_stall_count = 0;
+-
+-   //fprintf(stderr, "%s: ring_idx=%d seqno=%d\n", __func__, ring_idx, seqno);
+ 
+    list_for_each_entry_safe (struct venus_fence, fence, &timeline->fences, head) {
+       if (!venus_fence_is_signaled(fence, timeline->cur_seqno))
+-         return;
++         break;
+ 
+-      //fprintf(stderr, "%s: fence_retire ring_idx=%d seqno=%d\n", __func__, ring_idx, seqno);
+-      ctx->base.fence_retire(&ctx->base, ring_idx, fence->fence_id);
++      list_del(&fence->head);
++      list_addtail(&fence->head, &retired);
++   }
++   mtx_unlock(&ctx->timeline_mutex);
+ 
++   list_for_each_entry_safe (struct venus_fence, fence, &retired, head) {
++      ctx->base.fence_retire(&ctx->base, ring_idx, fence->fence_id);
+       list_del(&fence->head);
+       venus_context_free_fence(ctx, fence);
+    }
+@@ -284,32 +281,32 @@ venus_context_submit_fence(struct virgl_context *base,
+       return -ENOMEM;
+ 
+    fence->flags = flags;
+-   fence->seqno = timeline->next_seqno++;
+    fence->fence_id = fence_id;
+ 
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_lock(&ctx->timeline_mutex);
+-
++   mtx_lock(&ctx->timeline_mutex);
++   fence->seqno = timeline->next_seqno++;
+    list_addtail(&fence->head, &timeline->fences);
+    ctx->timeline_busy_mask |= 1ull << ring_idx;
+-
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_unlock(&ctx->timeline_mutex);
++   mtx_unlock(&ctx->timeline_mutex);
+ 
+    if (vkr_renderer_submit_fence(base->ctx_id, flags, ring_idx, fence_id))
+       return 0;
+ 
+    /* recover timeline fences and busy_mask on submit_fence request failure */
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_lock(&ctx->timeline_mutex);
+-
+-   list_del(&fence->head);
++   bool found = false;
++   mtx_lock(&ctx->timeline_mutex);
++   list_for_each_entry_safe (struct venus_fence, iter, &timeline->fences, head) {
++      if (iter == fence) {
++         list_del(&fence->head);
++         found = true;
++         break;
++      }
++   }
+    ctx->timeline_busy_mask = old_busy_mask;
++   mtx_unlock(&ctx->timeline_mutex);
+ 
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_unlock(&ctx->timeline_mutex);
+-
+-   venus_context_free_fence(ctx, fence);
++   if (found)
++      venus_context_free_fence(ctx, fence);
+    //fprintf(stderr, "%s: failed to submit fence\n", __func__);
+    return -1;
+ }
+@@ -320,12 +317,14 @@ venus_lookup_context(uint32_t ctx_id)
+ {
+    struct venus_context *ctx = NULL;
+ 
++   mtx_lock(&contexts_mutex);
+    list_for_each_entry (struct venus_context, iter, &contexts, head) {
+       if (iter->base.ctx_id == ctx_id) {
+          ctx = iter;
+          break;
+       }
+    }
++   mtx_unlock(&contexts_mutex);
+ 
+    return ctx;
+ }
+@@ -333,13 +332,17 @@ venus_lookup_context(uint32_t ctx_id)
+ static void
+ venus_add_context(struct venus_context *ctx)
+ {
++   mtx_lock(&contexts_mutex);
+    list_addtail(&ctx->head, &contexts);
++   mtx_unlock(&contexts_mutex);
+ }
+ 
+ static void
+ venus_remove_context(struct venus_context *ctx)
+ {
++   mtx_lock(&contexts_mutex);
+    list_del(&ctx->head);
++   mtx_unlock(&contexts_mutex);
+ }
+ 
+ static void
+@@ -349,8 +352,18 @@ venus_context_destroy(struct virgl_context *base)
+ 
+    vkr_renderer_destroy_context(base->ctx_id);
+ 
+-   list_for_each_entry_safe (struct venus_fence, fence, &ctx->free_fences, head)
++   for (uint32_t i = 0; i < ARRAY_SIZE(ctx->timelines); i++) {
++      list_for_each_entry_safe (struct venus_fence, fence, &ctx->timelines[i].fences, head) {
++         list_del(&fence->head);
++         free(fence);
++      }
++   }
++   list_for_each_entry_safe (struct venus_fence, fence, &ctx->free_fences, head) {
++      list_del(&fence->head);
+       free(fence);
++   }
++   mtx_destroy(&ctx->free_fences_mutex);
++   mtx_destroy(&ctx->timeline_mutex);
+    venus_context_resource_table_fini(ctx);
+ 
+    venus_remove_context(ctx);
+@@ -401,6 +414,8 @@ venus_context_create(uint32_t ctx_id,
+       return NULL;
+    }
+ 
++   mtx_init(&ctx->timeline_mutex, mtx_plain);
++   mtx_init(&ctx->free_fences_mutex, mtx_plain);
+    venus_context_init_base(ctx);
+    venus_context_resource_table_init(ctx);
+    venus_context_init_timelines(ctx);
+@@ -438,6 +453,7 @@ venus_renderer_init(void)
+ {
+    //fprintf(stderr, "%s: entry\n", __func__);
+ 
++   mtx_init(&contexts_mutex, mtx_plain);
+    list_inithead(&contexts);
+ 
+    static const uint32_t required_flags =
+diff --git a/src/venus_context.h b/src/venus_context.h
+index 9db1fb4..8cdbce4 100644
+--- a/src/venus_context.h
++++ b/src/venus_context.h
+@@ -6,6 +6,7 @@
+ #include <inttypes.h>
+ #include <stdatomic.h>
+ #include <stdbool.h>
++#include "c11/threads.h"
+ 
+ #include "util/hash_table.h"
+ #include "util/list.h"
+@@ -33,14 +34,14 @@ struct venus_context {
+    /* this tracks resources early attached in get_blob */
+    struct hash_table *resource_table;
+ 
+-   //mtx_t timeline_mutex;
++   mtx_t timeline_mutex;
+    struct venus_timeline timelines[VENUS_CONTEXT_TIMELINE_COUNT];
+    /* which timelines have fences */
+    uint64_t timeline_busy_mask;
+    /* this points a region of shmem updated by the render worker */
+    const volatile atomic_uint *timeline_seqnos;
+ 
+-   //mtx_t free_fences_mutex;
++   mtx_t free_fences_mutex;
+    struct list_head free_fences;
+ };
+ 
