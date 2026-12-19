@@ -9,6 +9,7 @@
 name: xnu-kernel
 on:
   push:
+    branches: [main]   # a branch is checked by its pull request
     paths:
       - .github/workflows/xnu-kernel.yml
       - xnu-patches/**

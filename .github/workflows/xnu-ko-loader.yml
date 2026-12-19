@@ -5,6 +5,7 @@
 name: xnu-ko-loader
 on:
   push:
+    branches: [main]   # a branch is checked by its pull request
     paths: [.github/workflows/xnu-ko-loader.yml, xnu-ko/**, fki-ko/fki.h, xnu-patches/include/**]
   pull_request:
     paths: [.github/workflows/xnu-ko-loader.yml, xnu-ko/**, fki-ko/fki.h, xnu-patches/include/**]
