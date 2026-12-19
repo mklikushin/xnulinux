@@ -1662,7 +1662,11 @@ static int dk_worker_step(void)
 		__atomic_sub_fetch(&dk_work_pending, 1, __ATOMIC_SEQ_CST);
 		if (!dk_file)
 			res = -6;
-		else if (s->op == LINUX64_DISK_OP_SYNC)
+		else if (s->op == LINUX64_DISK_OP_DISCARD) {
+			int kb = READ_ONCE(disk_discard_min_kb);
+			res = READ_ONCE(disk_discard) && (kb <= 0 || s->len >= ((unsigned long)kb << 10)) ?
+				fki_file_discard_host(dk_file, s->off, s->len) : 0;
+		} else if (s->op == LINUX64_DISK_OP_SYNC)
 			res = fki_file_fsync(dk_file);
 		else if (s->op == LINUX64_DISK_OP_WRITE)
 			res = fki_file_pwrite(dk_file, dk_bounce[i], s->len, s->off);
@@ -1726,9 +1730,12 @@ static long disk_async_submit(struct linux64_disk_op *q)
 
 	if (!dk_file || !dk_worker_count)
 		return -6;
-	if (q->op != LINUX64_DISK_OP_READ && q->op != LINUX64_DISK_OP_WRITE && q->op != LINUX64_DISK_OP_SYNC)
-		return -22;
-	if (q->op != LINUX64_DISK_OP_SYNC) {
+	if (q->op == LINUX64_DISK_OP_DISCARD) {
+		if (q->off >= dk_size || q->len > dk_size - q->off)
+			return -22;
+	} else if (q->op != LINUX64_DISK_OP_SYNC) {
+		if (q->op != LINUX64_DISK_OP_READ && q->op != LINUX64_DISK_OP_WRITE)
+			return -22;
 		if (q->len > DISK_ASYNC_CHUNK || (q->len && !q->buf))
 			return -22;
 	}

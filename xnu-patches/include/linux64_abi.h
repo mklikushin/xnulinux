@@ -266,6 +266,7 @@ enum {
 	LINUX64_DISK_OP_READ  = 0,
 	LINUX64_DISK_OP_WRITE = 1,
 	LINUX64_DISK_OP_SYNC  = 2,
+	LINUX64_DISK_OP_DISCARD = 3,
 };
 
 struct linux64_disk_op {
