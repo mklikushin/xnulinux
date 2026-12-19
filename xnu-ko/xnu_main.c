@@ -1645,7 +1645,7 @@ static void host_events_post(unsigned slot)
 		return;
 	/* XNU takes the events on whichever of its CPUs gets to them first (an exchange with 0): or them in, in one step */
 	__atomic_fetch_or(xnu_host_events, ev, __ATOMIC_RELEASE);
-	__atomic_store_n(&xnu_ipi_pending[slot], 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&xnu_ipi_pending[slot * LINUX64_IPI_STRIDE], 1, __ATOMIC_RELEASE);
 }
 
 static int dk_worker_step(void)
@@ -3115,8 +3115,8 @@ static void acct_report(void)
 		for (unsigned c = 0; c < LINUX64_EL0_CLASSES; c++) {
 			unsigned long n = 0, t = 0;
 			for (unsigned s = 0; s < LINUX64_EL0_CPUS; s++) {
-				n += READ_ONCE(xnu_el0_stat[(s * 2 + 0) * LINUX64_EL0_CLASSES + c]);
-				t += READ_ONCE(xnu_el0_stat[(s * 2 + 1) * LINUX64_EL0_CLASSES + c]);
+				n += READ_ONCE(xnu_el0_stat[(s * 2 + 0) * LINUX64_STAT_STRIDE + c]);
+				t += READ_ONCE(xnu_el0_stat[(s * 2 + 1) * LINUX64_STAT_STRIDE + c]);
 			}
 			put_str(&p, cls[c]); p = put_dec(p, n - last_n[c]); put_str(&p, "/"); p = put_dec(p, (t - last_t[c]) * 1000 / dt); put_str(&p, "%o");
 			last_n[c] = n; last_t[c] = t;
@@ -3130,12 +3130,25 @@ static void acct_report(void)
 	logs(buf);
 }
 
+/* Counters updated on every switch or idle turn have one writer per CPU.
+ * The exception total is already aggregated in batches by the guest. */
+static unsigned long monitor_count(unsigned index)
+{
+	unsigned long total = 0;
+
+	if (index == LINUX64_CTR_EL0_EXC)
+		return xnu_dbg[index];
+	for (int cpu = 0; cpu < cpus; cpu++)
+		total += xnu_dbg[LINUX64_CPU_SLOT(cpu_mpidr[cpu]) * LINUX64_NCOUNTERS + index];
+	return total;
+}
+
 static int monitor_fn(void *arg)
 {
 	static const struct { int i; const char *name; } dec[] = {
 		{ LINUX64_CTR_IDLE_THREAD, " idle_thread=" }, { LINUX64_CTR_MACHINE_IDLE, " machine_idle=" },
 		{ LINUX64_CTR_CPU_IDLE, " cpu_idle=" }, { LINUX64_CTR_HOST_IDLE, " host_idle=" }, { LINUX64_CTR_SWITCHES, " switches=" },
-		{ LINUX64_CTR_LAST_CALL, " last_call=" }, { LINUX64_CTR_RTCLOCK, " rtclock=" }, { LINUX64_CTR_EL0_EXC, " el0exc=" },
+		{ LINUX64_CTR_RTCLOCK, " rtclock=" }, { LINUX64_CTR_EL0_EXC, " el0exc=" },
 	}, hex[] = {
 		{ LINUX64_CTR_EL0_ESR, " esr=0x" }, { LINUX64_CTR_EL0_FAR, " far=0x" }, { LINUX64_CTR_EL0_PC, " pc=0x" },
 		{ LINUX64_CTR_BAD_ESR, " bad_esr=0x" }, { LINUX64_CTR_THREAD, " thread=0x" },
@@ -3197,7 +3210,7 @@ static int monitor_fn(void *arg)
 			continue;
 		char buf[420]; char *p = buf;
 		put_str(&p, "xnu: monitor");
-		for (unsigned i = 0; i < sizeof(dec) / sizeof(dec[0]); i++) { put_str(&p, dec[i].name); p = put_dec(p, xnu_dbg[dec[i].i]); }
+		for (unsigned i = 0; i < sizeof(dec) / sizeof(dec[0]); i++) { put_str(&p, dec[i].name); p = put_dec(p, monitor_count(dec[i].i)); }
 		put_str(&p, " kfaults="); p = put_dec(p, kfaults);
 		put_str(&p, " moved="); p = put_dec(p, kfault_moved);
 		for (unsigned i = 0; i < sizeof(hex) / sizeof(hex[0]); i++) { put_str(&p, hex[i].name); put_hex(&p, xnu_dbg[hex[i].i]); }
@@ -4105,7 +4118,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	}
 	*(unsigned int *)a_host_abi = LINUX64_ABI_VERSION;
 	if (!a_events || (a_events & 3) || !va_in_loaded_segs_prot(&img, a_events, 4, 3) ||
-	    !a_pending || (a_pending & 3) || !va_in_loaded_segs_prot(&img, a_pending, LINUX64_CPU_SLOTS * 4, 3)) {
+	    !a_pending || (a_pending & 3) || !va_in_loaded_segs_prot(&img, a_pending, LINUX64_CPU_SLOTS * LINUX64_IPI_STRIDE * 4, 3)) {
 		logs("xnu: _linux64_host_events or _linux64_ipi_pending missing or invalid (stale kernel incompatible with host ABI)");
 		return -22;
 	}
@@ -4149,7 +4162,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	}
 	{
 		u64_t a_dbg = macho_sym(&img, "_linux64_dbg");
-		if (a_dbg && ((a_dbg & 7) || !va_in_loaded_segs_prot(&img, a_dbg, 16 * sizeof(unsigned long), 1))) {
+		if (a_dbg && ((a_dbg & 7) || !va_in_loaded_segs_prot(&img, a_dbg, LINUX64_CPU_SLOTS * LINUX64_NCOUNTERS * sizeof(unsigned long), 1))) {
 			logs("xnu: ignoring invalid _linux64_dbg symbol");
 			a_dbg = 0;
 		}
@@ -4158,7 +4171,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		u64_t a_stat = macho_sym(&img, "_linux64_el0_stat");
 		if (a_stat && ((a_stat & 7) ||
 		    !va_in_loaded_segs_prot(&img, a_stat,
-					    (u64_t)LINUX64_EL0_CPUS * 2 * LINUX64_EL0_CLASSES * sizeof(unsigned long), 1))) {
+					    (u64_t)LINUX64_EL0_CPUS * 2 * LINUX64_STAT_STRIDE * sizeof(unsigned long), 1))) {
 			logs("xnu: ignoring invalid _linux64_el0_stat symbol");
 			a_stat = 0;
 		}

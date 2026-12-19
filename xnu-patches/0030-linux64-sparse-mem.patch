@@ -11,9 +11,9 @@ index 6c10f36..45430ee 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
 @@ -239,6 +239,72 @@ unsigned int linux64_host_abi_version;
- unsigned int linux64_vint[LINUX64_CPU_SLOTS];
- unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS];
- unsigned long linux64_dbg[LINUX64_NCOUNTERS];
+ unsigned int linux64_vint[LINUX64_CPU_SLOTS * 16];
+ unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS * LINUX64_IPI_STRIDE];
+ unsigned long linux64_dbg[LINUX64_CPU_SLOTS * LINUX64_NCOUNTERS];
 +struct linux64_sparse_hdr *linux64_sparse_hdr;
 +unsigned int linux64_sparse_mem;
 +
