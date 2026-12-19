@@ -8,7 +8,8 @@
 # (user-mode, NAT to the host's network) with the guest's SSH on 127.0.0.1:$SSH_PORT, forwarded to whatever address the
 # guest got from gvproxy's DHCP (it is not always .2: a lease from an earlier run can move it to .3).
 #
-# Needs krunkit, libkrun-efi, virglrenderer, MoltenVK and gvproxy under $KRUN (scripts/krun-install.sh).
+# Needs krunkit, libkrun-efi, virglrenderer, MoltenVK and gvproxy under $KRUN.
+# For the managed VM workflow and libkrun build instructions, see tools/krunkit/README.md.
 set -euo pipefail
 KRUN=${KRUN:-$HOME/.local/krunkit}
 DISK=${DISK:-$HOME/.tart/vms/xnupoc/disk.img}
