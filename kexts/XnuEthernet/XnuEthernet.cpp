@@ -33,8 +33,6 @@ constexpr unsigned frameBytes = 9018;       // jumbo frame up to 9000 MTU + 14-b
 constexpr unsigned frameBufBytes = frameBytes + 64;
 constexpr unsigned rxBatchBufBytes = 65536; // 64 KiB RX batch buffer (~42 1500B frames or ~7 jumbo frames per upcall)
 constexpr unsigned rxBatchMax = 512;
-constexpr unsigned burstPollUs = 5, burstPollRounds = 40;    // 200 us zero-upcall active RX micro-poll burst
-constexpr unsigned microPollUs = 20, microPollRounds = 15;   // +300 us zero-upcall tail micro-poll
 constexpr unsigned fastPollMs = 2, idlePollMs = 50, fastPollTicks = 250;   // event-woken sleep; 50 ms idle safety fallback
 constexpr UInt64 linkSpeed = 1000 * 1000000ULL;
 }
@@ -216,8 +214,10 @@ UInt32 XnuEthernet::outputPacket(mbuf_t packet, void *param)
         return kIOReturnOutputSuccess;
     }
     ++fTxPackets;
-    fActive = true;
-    linux64_net_wake();
+    if (linux64_net_pending()) {
+        fActive = true;
+        linux64_net_wake();
+    }
     return kIOReturnOutputSuccess;
 }
 
@@ -281,30 +281,18 @@ unsigned XnuEthernet::pollReceive()
     return count;
 }
 
-// Event-driven RX thread: zero-upcall micro-poll on active bursts, then race-free linux64_net_wait() woken on TX or host RX.
+// Event-driven RX thread: race-free linux64_net_wait() woken on TX or host RX.
 void XnuEthernet::pollThread(void *self, wait_result_t)
 {
     XnuEthernet *ethernet = static_cast<XnuEthernet *>(self);
     unsigned quiet = fastPollTicks;
-    unsigned micro = burstPollRounds + microPollRounds;
     for (;;) {
         unsigned rx = ethernet->pollReceive();
         if (rx > 0 || ethernet->fActive) {
             ethernet->fActive = false;
             quiet = 0;
-            micro = 0;
             if (rx >= rxBatchMax)
                 continue;
-        }
-        if (micro < burstPollRounds) {
-            ++micro;
-            IODelay(burstPollUs);
-            continue;
-        }
-        if (micro < burstPollRounds + microPollRounds) {
-            ++micro;
-            IODelay(microPollUs);
-            continue;
         }
         if (quiet < fastPollTicks)
             ++quiet;
