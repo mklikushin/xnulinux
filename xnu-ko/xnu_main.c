@@ -1769,7 +1769,9 @@ static long disk_async_complete(struct linux64_disk_op *q)
 		return -11;	/* -EAGAIN: still running on host worker */
 	if (state != DK_SLOT_DONE)
 		return -22;
-	res = s->res;
+	/* COMPLETE reserves -EAGAIN for a live slot. Report a finished worker's
+	 * -EAGAIN as -EIO so the guest never retries after we release the slot. */
+	res = s->res == -11 ? -5 : s->res;
 	if (s->op == LINUX64_DISK_OP_READ && res > 0 && q->buf) {
 		unsigned long n = (unsigned long)res < (unsigned long)q->len ? (unsigned long)res : (unsigned long)q->len;
 		x_memcpy(q->buf, dk_bounce[q->slot], n);
