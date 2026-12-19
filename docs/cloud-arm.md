@@ -65,7 +65,7 @@ Commands are marked with where they run: **VM** (the cloud VM), **Mac**, **lapto
   Any arm64 VM with pointer authentication, 4 KB pages and at least 16 GB of RAM should be a candidate, but only the
   one above was tested. The memory numbers in section 5 are for 32 GB.
 - **Your own machine** with ssh, to drive the VM.
-- **macOS 27.2 (26B123) from Apple.** On the default route the VM fetches 13.8 GB of Apple's restore image straight from
+- **macOS 27.3 (26C62) from Apple.** On the default route the VM fetches 13.8 GB of Apple's restore image straight from
   Apple's update server. On the Mac route the Mac downloads the whole image (about 25 GB), and you also need a way to
   move about 30 GB from the Mac to the VM: an object-storage bucket, or plain ssh if the two are close.
 
@@ -180,18 +180,19 @@ acceptable to you before you run it. The files stay on the VM.
    Expected: a file of about 24 MB.
 
 4. **VM.** Get the kernel collection input, `kc27.bin`. It is the kernel cache of the virtual-Mac variant of macOS
-   27.2, which holds the Apple kernel extensions the hosted system needs. macOS-DroidVM's tools fetch that one member
+   27.3, which holds the Apple kernel extensions the hosted system needs. macOS-DroidVM's tools fetch that one member
    from Apple's own update server and check it against Apple's manifest; the `ipsw` tool unpacks it.
 
    ```sh
    cd ~/w/dvm
-   mkdir -p toolchains/ipsw artifacts/27.2 out/kc
+   cp ~/w/poc/tools/cloud/vm/macos-27.3-26C62.json configs/
+   mkdir -p toolchains/ipsw artifacts/27.3 out/kc
    curl -fsSL -o ~/ipsw.tgz https://github.com/blacktop/ipsw/releases/download/v3.1.749/ipsw_3.1.749_linux_arm64.tar.gz
    tar -C toolchains/ipsw -xzf ~/ipsw.tgz
-   python3 scripts/macos-inputs.py --profile configs/macos-27.2-26B123.json --output artifacts/27.2/inventory-26B123
-   python3 scripts/macos-fetch-member.py KernelCache --profile configs/macos-27.2-26B123.json \
-     --inventory artifacts/27.2/inventory-26B123/identities.json --identity vma2macosap --output-dir artifacts/27.2 --jobs 8
-   toolchains/ipsw/ipsw img4 im4p extract -o out/kc/kc27.bin artifacts/27.2/kernelcache.release.vma2
+   python3 scripts/macos-inputs.py --profile configs/macos-27.3-26C62.json --output artifacts/27.3/inventory-26C62
+   python3 scripts/macos-fetch-member.py KernelCache --profile configs/macos-27.3-26C62.json \
+     --inventory artifacts/27.3/inventory-26C62/identities.json --identity vma2macosap --output-dir artifacts/27.3 --jobs 8
+   toolchains/ipsw/ipsw img4 im4p extract -o out/kc/kc27.bin artifacts/27.3/kernelcache.release.vma2
    ls -la out/kc/kc27.bin
    ```
 
@@ -200,7 +201,7 @@ acceptable to you before you run it. The files stay on the VM.
    not needed.)
 
 5. **VM.** Apply xnulinux's patches, build the kernel again with the kexts, and install the collection. The disk in
-   this guide is macOS 27.2, so the code-signing platform version must be 27:
+   this guide is macOS 27.3, so the code-signing platform version must be 27:
 
    ```sh
    cd ~/w/poc
@@ -288,7 +289,7 @@ Check: `cat /etc/xnulinux.conf` shows the four lines.
 
 ## 7. Build the disk on Linux (no Mac)
 
-This is the main route. One script on the VM, `tools/cloud/vm/build-disk-linux.sh`, fetches macOS 27.2 (26B123) from
+This is the main route. One script on the VM, `tools/cloud/vm/build-disk-linux.sh`, fetches macOS 27.3 (26C62) from
 Apple's own update server and builds `mac.img`, `mac.conf` and `trustcache.bin` on the VM. Nothing of Apple's leaves
 the VM, and nothing has to be moved between machines.
 
@@ -381,7 +382,7 @@ is missing). `--help` says exactly which commands run as root.
    Check: the log's last lines are `disk ready in /var/tmp/macimg:`, the three files, and `boot it with: ...`. Then:
 
    ```sh
-   cat /var/tmp/macimg/mac.conf     # ROOT_UUID=... BOOT_UUID=... MACOS=27.2
+   cat /var/tmp/macimg/mac.conf     # ROOT_UUID=... BOOT_UUID=... MACOS=27.3
    python3 tools/cloud/vm/apfs-alloc-count.py --offset $((501 << 20)) /var/tmp/macimg/mac.img   # every volume: ok
    ```
 
@@ -399,7 +400,7 @@ is missing). `--help` says exactly which commands run as root.
 | `--screen-sharing on\|off` | off | Screen Sharing (port 5900 in the guest). |
 | `--autologin on\|off` | on | Off shows the login window at boot; log in with `tools/cloud/guest-login` (section 11). |
 | `--tuning on\|off` | on | The settings of section 12, applied to the disk before the first boot. |
-| `--macos NAME` | `27.2-26B123` | The macOS build. It must match the kernel collection. Only this one was tested. |
+| `--macos NAME` | `27.3-26C62` | The macOS build. It must match the kernel collection. Other names use macOS-DroidVM profiles. |
 | `--work DIR` | `OUT-work` | Downloads and tools. Keep it: a later build reuses it and takes about 3 minutes. |
 | `--force STAGE` | | Run a stage again. `--force image` rebuilds `mac.img` from the downloads. |
 
@@ -469,7 +470,7 @@ exact revisions are in `tools/cloud/vm/build-disk-linux.lock`.
 | [linux-apfs-rw](https://github.com/linux-apfs/linux-apfs-rw) | commit `0318712` | GPL-2.0-only | The kernel module `apfs.ko`, built for the running kernel and loaded while the disk is built. |
 | [apfsprogs](https://github.com/linux-apfs/apfsprogs) | commit `1bd1c1c` | GPL-2.0-only | `mkapfs`, for the new volumes. |
 | [ipsw](https://github.com/blacktop/ipsw) | release 3.1.749, checked by SHA-256 | MIT | Decrypting the two encrypted members. |
-| macOS 27.2 (26B123) restore image | Apple's update server; manifest SHA-256 pinned by macOS-DroidVM | Apple's software licence | The system itself. See the note at the top of this guide. |
+| macOS 27.3 (26C62) restore image | Apple's update server; manifest SHA-256 pinned in tools/cloud/vm/macos-27.3-26C62.json | Apple's software licence | The system itself. See the note at the top of this guide. |
 
 Because macOS-DroidVM states no licence, this repository copies none of its code. The script downloads it to your
 VM at the pinned commit and runs it there, unchanged on disk. Three things are adjusted from outside at run time, and
@@ -557,12 +558,12 @@ that folder. `build-disk.sh --help` lists the stages and settings.
    Check: the last lines list versions of `tart`, `zstd`, `cmake`, `ninja`, `meson`, `llvm@22`, `glslang`, and the
    repository's commit.
 
-4. Install the guest and build the GPU bundle. Set `IPSW` to the macOS 27.2 (26B123) restore image for Apple silicon,
+4. Install the guest and build the GPU bundle. Set `IPSW` to the macOS 27.3 (26C62) restore image for Apple silicon,
    as a file you downloaded from Apple or Apple's own download address for it. It must be the same build as the
    `kc27.bin` from section 4. Both stages are long; run them where they survive a dropped connection:
 
    ```sh
-   IPSW=/path/to/UniversalMac_27.2_26B123_Restore.ipsw nohup bash build-disk.sh vm  > ~/vm.out  2>&1 &
+   IPSW=/path/to/UniversalMac_27.3_26C62_Restore.ipsw nohup bash build-disk.sh vm  > ~/vm.out  2>&1 &
    nohup bash build-disk.sh gpu > ~/gpu.out 2>&1 &
    ```
 
@@ -579,7 +580,7 @@ that folder. `build-disk.sh --help` lists the stages and settings.
    ```
 
    Check: the output ends with `disk stage done` and shows three files in `~/xnubuild/macvm/`: `mac.img` (sparse; 28
-   GB used here), `mac.conf` with `ROOT_UUID=`, `BOOT_UUID=` and `MACOS=27.2`, and `trustcache.bin`.
+   GB used here), `mac.conf` with `ROOT_UUID=`, `BOOT_UUID=` and `MACOS=27.3`, and `trustcache.bin`.
 
    Without `EXTRAS=1` the user is `xnu` with upstream's default password, and there is no ssh into the guest.
    Third-party applications, developer tools included, can be put on the disk by setting `APPS` to a folder of
@@ -633,7 +634,7 @@ Check on the **VM**, whichever way you used:
 
 ```sh
 ls -ls /var/tmp/macimg/        # mac.img, mac.conf, trustcache.bin
-cat /var/tmp/macimg/mac.conf   # ROOT_UUID=... BOOT_UUID=... MACOS=27.2
+cat /var/tmp/macimg/mac.conf   # ROOT_UUID=... BOOT_UUID=... MACOS=27.3
 ```
 
 ## 10. Boot and stop
@@ -679,12 +680,12 @@ the VM by DHCP; the tools look it up.
   tools/cloud/guest-console 'sw_vers' 8
   ```
 
-  Expected: `ProductName: macOS`, `ProductVersion: 27.2`, `BuildVersion: 26B123`. Keep lines short; the console is slow.
+  Expected: `ProductName: macOS`, `ProductVersion: 27.3`, `BuildVersion: 26C62`. Keep lines short; the console is slow.
 
 - **ssh** (needs `--ssh-key` in section 7, or `EXTRAS=1` in section 8). It jumps through the VM:
 
   ```sh
-  tools/cloud/guest-ssh 'sw_vers -productVersion; whoami'      # expect: 27.2 and xnu
+  tools/cloud/guest-ssh 'sw_vers -productVersion; whoami'      # expect: 27.3 and xnu
   tools/cloud/guest-ssh 'sudo -S -p "" id -u' < "$GUEST_PASSWORD_FILE"   # expect: 0
   ```
 
@@ -882,7 +883,7 @@ Run these from the **laptop** and compare:
 
 ```sh
 tools/cloud/vm-ssh 'lsmod | grep -c "^xnu "'                                  # 1
-tools/cloud/guest-ssh 'sw_vers -productVersion; pgrep -x Dock >/dev/null && echo desktop-up'   # 27.2, desktop-up
+tools/cloud/guest-ssh 'sw_vers -productVersion; pgrep -x Dock >/dev/null && echo desktop-up'   # 27.3, desktop-up
 tools/cloud/guest-ssh 'launchctl print system/com.apple.bluetoothd | grep -E "runs|last exit"' # runs = 1, never exited
 tools/cloud/guest-screenshot check.png                                        # a PNG of the desktop
 tools/cloud/boot-cycle.sh 0 check                                             # dock=up ... crash-reports: ...

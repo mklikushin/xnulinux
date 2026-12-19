@@ -20,8 +20,8 @@
 #   --screen-sharing on|off  Screen Sharing in the hosted system [XNU_DISK_SCREEN_SHARING, default off]
 #   --autologin on|off    log the user in at boot; off shows the login window [XNU_DISK_AUTOLOGIN, default on]
 #   --tuning on|off       the settings for CPU rendering of docs/cloud-arm.md section 12 [XNU_DISK_TUNING, default on]
-#   --macos NAME          the macOS build, a profile of macOS-DroidVM [XNU_DISK_MACOS, default in build-disk-linux.lock].
-#                         It must be the build your kernel collection was made from. Only 27.2-26B123 was tested.
+#   --macos NAME          the macOS build, a restore profile [XNU_DISK_MACOS, default in build-disk-linux.lock].
+#                         It must be the build your kernel collection was made from.
 #   --repo DIR            this repository on the host [default: the checkout this script is in]
 #   --install-deps        let the preflight stage install missing Ubuntu packages with sudo apt-get
 #   --force STAGE         run STAGE again even if it is done (repeatable). --force image rebuilds mac.img from the inputs.
@@ -113,6 +113,9 @@ flock -n 9 || die "another build-disk-linux.sh is working on $OUT" 1
 # --- what each stage must leave behind -----------------------------------------------------------------------------------
 check_preflight() { [ -e "$STATE/preflight.done" ]; }
 check_deps() {
+  if [ "$MACOS" = "$MACOS_PROFILE" ]; then
+    cmp -s "$HERE/macos-$MACOS.json" "$DVM/configs/macos-$MACOS.json" || return 1
+  fi
   [ "$(git -C "$DVM" rev-parse HEAD 2>/dev/null)" = "$DROIDVM_COMMIT" ] && [ -x "$DVM/sources/apfsprogs/mkapfs/mkapfs" ] &&
     [ -x "$DVM/toolchains/ipsw/ipsw" ] && [ -e "$DVM/sources/linux-apfs-rw/apfs.ko" ] &&
     modinfo "$DVM/sources/linux-apfs-rw/apfs.ko" 2>/dev/null | grep -q "^vermagic: *$(uname -r) "
@@ -193,9 +196,14 @@ fetch_git() {	# URL COMMIT DIR
   fi
   [ "$(git -C "$3" rev-parse HEAD)" = "$2" ]
 }
+# DroidVM resolves profiles inside its checkout. Refresh the local pin even with cached tools.
+install_profile() {
+  [ "$MACOS" != "$MACOS_PROFILE" ] || cp "$HERE/macos-$MACOS.json" "$DVM/configs/"
+}
 do_deps() {
   local pin n
   fetch_git "$DROIDVM_URL" "$DROIDVM_COMMIT" "$DVM" || { err "could not fetch macOS-DroidVM at $DROIDVM_COMMIT from $DROIDVM_URL"; return 1; }
+  install_profile || return 1
   [ -f "$DVM/configs/macos-$MACOS.json" ] || { err "macOS-DroidVM has no profile configs/macos-$MACOS.json (see its configs/ for the names)"; return 2; }
   for n in linux-apfs-rw:$APFS_RW_COMMIT apfsprogs:$APFSPROGS_COMMIT; do
     pin=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['sources'][sys.argv[2]]['commit'])" "$DVM/configs/sources.lock.json" "${n%%:*}")
