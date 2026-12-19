@@ -80,7 +80,7 @@ BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override
 
 K=/lib/modules/$(uname -r)/build
 build() {	# a module; on failure its compiler errors, modpost's, and what make said when it stopped (no kernel headers)
-  local log; log=$(make -s -C "$K" M="$PWD/$1" ${2:-} modules 2>&1) ||
+  local log; log=$(make -s -j"$(nproc 2>/dev/null || echo 4)" -C "$K" M="$PWD/$1" ${2:-} modules 2>&1) ||
     { { echo "$log" | grep -iE "error|\*\*\*" || echo "$log" | tail -5; } | head -20 >&2; exit 1; }
 }
 # fki built into the host kernel: vmlinux exports its symbols (the kernel's Module.symvers says so whether or not the
