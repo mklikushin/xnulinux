@@ -344,8 +344,9 @@ static atomic_t fki_kick_claimed[NR_CPUS];
 static void fki_kick_fn(void *unused) { atomic_set_release(&fki_kick_claimed[smp_processor_id()], 0); }
 static DEFINE_PER_CPU(call_single_data_t, fki_kick_csd);
 
-void fki_kick_cpu(int cpu)
+static void fki_kick_body(void *arg)
 {
+	int cpu = *(int *)arg;
 	struct task_struct *t;
 
 	cpu = fki_cpu_map(cpu);
@@ -360,6 +361,13 @@ void fki_kick_cpu(int cpu)
 		if (smp_call_function_single_async(cpu, per_cpu_ptr(&fki_kick_csd, cpu)))
 			atomic_set_release(&fki_kick_claimed[cpu], 0);
 	}
+}
+
+void fki_kick_cpu(int cpu)
+{
+	preempt_disable();
+	fki_arch_linux_runs(fki_kick_body, &cpu);
+	preempt_enable();
 }
 EXPORT_SYMBOL(fki_kick_cpu);
 
