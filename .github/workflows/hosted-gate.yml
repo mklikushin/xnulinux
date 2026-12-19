@@ -20,9 +20,23 @@ concurrency:
   group: hosted-gate-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
+  # the gate only waits, for as long as the slowest workflow takes: on a 1-vCPU GCP VM it holds none of the account's
+  # few GitHub-hosted runners (it falls back to one for fork pull requests)
+  runner:
+    uses: ./.github/workflows/runner-vm.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      arch: arm64
+      cpus: 1
+      disk-gb: 20
+      minutes: 370
+      hosted: ubuntu-24.04
   hosted:
     name: hosted
-    runs-on: ubuntu-24.04
+    needs: runner
+    runs-on: ${{ fromJSON(needs.runner.outputs.runs-on) }}
     timeout-minutes: 360
     steps:
       - name: Wait for the other hosted workflows on this commit

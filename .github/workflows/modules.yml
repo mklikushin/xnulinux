@@ -13,8 +13,18 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
+  runner:
+    uses: ./.github/workflows/runner-vm.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      arch: arm64
+      cpus: 16
+      hosted: ubuntu-24.04-arm
   build:
-    runs-on: ubuntu-24.04-arm
+    needs: runner
+    runs-on: ${{ fromJSON(needs.runner.outputs.runs-on) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Kernel headers

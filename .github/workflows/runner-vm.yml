@@ -1,0 +1,186 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# One ephemeral GCP runner VM for one job. A workflow calls this first and runs its job on the label it returns:
+#
+#   jobs:
+#     runner:
+#       uses: ./.github/workflows/runner-vm.yml
+#       permissions: { contents: read, id-token: write }
+#       with: { arch: arm64, cpus: 16, hosted: ubuntu-24.04-arm }
+#     build:
+#       needs: runner
+#       runs-on: ${{ fromJSON(needs.runner.outputs.runs-on) }}
+#
+# For a trusted run it starts a VM in xnulinux-ci-canary that registers a just-in-time runner with a random label of
+# its own, takes exactly that one job and powers off; this job, the next one and runner-sweeper.yml delete it. For
+# anything else, and whenever the VM cannot be had (no app key yet, quota, a GCE error), the job runs on the
+# GitHub-hosted label given as `hosted` instead, exactly as before.
+#
+# SECURITY (the repository is public):
+#   1. Trusted means the same thing as for the canary: mklikushin/xnulinux, actor and triggering actor mklikushin, and
+#      a pull request from a branch of this repository into main, a push to main, or workflow_dispatch. A fork's pull
+#      request (after a maintainer approves it to run at all) always gets the GitHub-hosted label and no credentials.
+#   2. GCP access is Workload Identity Federation only, with no keys. The provider admits only that repository, owner
+#      and actor (by name and id), GitHub-hosted runners, those events, and workflows whose file name starts with
+#      canary or runner; this file's tokens map to job_kind=runner, the only principal set that may act as
+#      runner-ci@xnulinux-ci-canary.iam.gserviceaccount.com.
+#   3. runner-ci may create, stop and delete only VMs and disks named xnu-runner-* (an IAM condition), use only the
+#      runners-us-central1 subnet, use only xnu-runner-* images, and read only the github-runner-app-key secret. It
+#      cannot touch the canary's VMs, bucket or service accounts, the radius-ci-runners project or any other.
+#   4. The runner VM has no service account and no external address. It reaches GitHub through Cloud NAT on its own
+#      subnet; the canary's subnet has no NAT. No firewall rule lets anything in.
+#   5. The GitHub App behind the key has Administration (and Metadata) on this repository only. Its installation
+#      token lives for this one job and is revoked at the end; the VM gets only a single-use just-in-time runner
+#      config, whose label (xnu-<128 random bits>) no other workflow can know, so no other job can land on the VM.
+#   6. One job per VM, never reused: the runner is ephemeral, the VM powers off after the job, a GCE max-run-duration
+#      deletes it whatever happens, and the C4A and C4 CPU quotas of the project are capped (96 and 64).
+name: runner-vm
+on:
+  workflow_call:
+    inputs:
+      arch:
+        description: arm64 (C4A) or x64 (C4)
+        type: string
+        default: arm64
+      cpus:
+        description: vCPUs (a standard machine size of the family)
+        type: number
+        default: 8
+      disk-gb:
+        type: number
+        default: 100
+      minutes:
+        description: the VM is deleted after this long whatever happens
+        type: number
+        default: 120
+      hosted:
+        description: the GitHub-hosted label to use when the VM is not to be had
+        type: string
+        required: true
+    outputs:
+      runs-on:
+        description: a JSON runs-on value
+        value: ${{ jobs.vm.outputs.runs-on }}
+permissions:
+  contents: read
+env:
+  GCP_PROJECT: xnulinux-ci-canary
+  GCP_ZONE: us-central1-b
+  WIF_PROVIDER: projects/786391197161/locations/global/workloadIdentityPools/github-xnulinux/providers/mklikushin-xnulinux
+  GCP_SERVICE_ACCOUNT: runner-ci@xnulinux-ci-canary.iam.gserviceaccount.com
+  APP_KEY_SECRET: github-runner-app-key
+jobs:
+  vm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      runs-on: ${{ steps.pick.outputs.runs-on }}
+    steps:
+      - id: trust
+        env:
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          REF: ${{ github.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          APP_ID: ${{ vars.RUNNER_APP_ID }}
+          INSTALLATION: ${{ vars.RUNNER_APP_INSTALLATION_ID }}
+        run: |
+          ok=false; why="actor $ACTOR (triggered by $TRIGGERING_ACTOR), event $EVENT"
+          if [ "$REPO" = mklikushin/xnulinux ] && [ "$ACTOR" = mklikushin ] && [ "$TRIGGERING_ACTOR" = mklikushin ]; then
+            case "$EVENT" in
+              pull_request) [ "$HEAD_REPO" = "$REPO" ] && ok=true || why="$why: the pull request's branch is in $HEAD_REPO" ;;
+              push) [ "$REF" = refs/heads/main ] && ok=true ;;
+              workflow_dispatch) ok=true ;;
+            esac
+          fi
+          if [ $ok = true ] && { [ -z "$APP_ID" ] || [ -z "$INSTALLATION" ]; }; then
+            ok=false; why="the runner GitHub App is not set up (repository variables RUNNER_APP_ID, RUNNER_APP_INSTALLATION_ID)"
+          fi
+          echo "trusted=$ok" >> "$GITHUB_OUTPUT"
+          echo "GCP runner: $ok ($why)"
+      - if: steps.trust.outputs.trusted == 'true'
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.GCP_SERVICE_ACCOUNT }}
+      - id: vm
+        if: steps.trust.outputs.trusted == 'true'
+        continue-on-error: true   # any failure here means the GitHub-hosted runner instead
+        env:
+          ARCH: ${{ inputs.arch }}
+          CPUS: ${{ inputs.cpus }}
+          DISK: ${{ inputs.disk-gb }}
+          MINUTES: ${{ inputs.minutes }}
+          APP_ID: ${{ vars.RUNNER_APP_ID }}
+          INSTALLATION: ${{ vars.RUNNER_APP_INSTALLATION_ID }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          case "$ARCH" in arm64) family=c4a; img=xnu-runner-arm64 ;; x64) family=c4; img=xnu-runner-x64 ;;
+            *) echo "::error::arch $ARCH"; exit 1 ;; esac
+          # VMs of earlier jobs that have powered off: delete them now rather than at the next sweep
+          gcloud compute instances list --project="$GCP_PROJECT" --filter='name~^xnu-runner- AND status=TERMINATED' \
+            --format='value(name)' | xargs -r gcloud compute instances delete --project="$GCP_PROJECT" --zone="$GCP_ZONE" --quiet --async || true
+
+          umask 077; key=$(mktemp)
+          gcloud secrets versions access latest --secret="$APP_KEY_SECRET" --project="$GCP_PROJECT" > "$key"
+          b64() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          now=$(date +%s)
+          jwt_body=$(printf '{"alg":"RS256","typ":"JWT"}' | b64).$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' $((now - 60)) $((now + 540)) "$APP_ID" | b64)
+          jwt=$jwt_body.$(printf '%s' "$jwt_body" | openssl dgst -sha256 -sign "$key" | b64)
+          rm -f "$key"
+          token=$(curl -fsS -X POST -H "Authorization: Bearer $jwt" -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/app/installations/$INSTALLATION/access_tokens" \
+            -d "{\"repositories\":[\"${REPO#*/}\"],\"permissions\":{\"administration\":\"write\",\"metadata\":\"read\"}}" | jq -r .token)
+          echo "::add-mask::$token"
+          revoke() { curl -fsS -o /dev/null -X DELETE -H "Authorization: Bearer $token" https://api.github.com/installation/token || true; }
+          trap revoke EXIT
+
+          label=xnu-$(openssl rand -hex 16)
+          vm=xnu-runner-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$(openssl rand -hex 3)
+          jit=$(curl -fsS -X POST -H "Authorization: Bearer $token" -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/$REPO/actions/runners/generate-jitconfig" \
+            -d "{\"name\":\"$vm\",\"runner_group_id\":1,\"labels\":[\"self-hosted\",\"$label\"],\"work_folder\":\"_work\"}" |
+            jq -r .encoded_jit_config)
+          echo "::add-mask::$jit"
+          [ -n "$jit" ] && [ "$jit" != null ]
+          meta=$(mktemp); printf '%s' "$jit" > "$meta"
+          boot=$(mktemp); cat > "$boot" <<'BOOT'
+          #!/bin/bash
+          # Takes the one job this VM was made for, then powers off (the runner is ephemeral: it exits after one job).
+          set -u
+          md=http://metadata.google.internal/computeMetadata/v1/instance/attributes
+          cfg=$(curl -fsS -H 'Metadata-Flavor: Google' "$md/jitconfig")
+          cd /opt/actions-runner && sudo -u runner -H ./run.sh --jitconfig "$cfg" 2>&1 | sed 's/^/runner: /'
+          poweroff
+          BOOT
+          sed -i 's/^          //' "$boot"
+          if ! gcloud compute instances create "$vm" --project="$GCP_PROJECT" --zone="$GCP_ZONE" \
+              --machine-type="$family-standard-$CPUS" --image-family="$img" --image-project="$GCP_PROJECT" \
+              --boot-disk-type=hyperdisk-balanced --boot-disk-size="${DISK}GB" --boot-disk-auto-delete \
+              --subnet=runners-us-central1 --no-address --no-service-account --no-scopes \
+              --shielded-vtpm --shielded-integrity-monitoring \
+              --max-run-duration="${MINUTES}m" --instance-termination-action=DELETE \
+              --labels="xnu-runner=true,gh-run=${GITHUB_RUN_ID},gh-attempt=${GITHUB_RUN_ATTEMPT}" \
+              --metadata=block-project-ssh-keys=true,enable-oslogin=false \
+              --metadata-from-file="startup-script=$boot,jitconfig=$meta" --format='value(name)'; then
+            rm -f "$meta"; exit 1
+          fi
+          rm -f "$meta"
+          echo "label=$label" >> "$GITHUB_OUTPUT"
+          echo "VM $vm ($family-standard-$CPUS, ${DISK} GB, deleted after ${MINUTES} min at the latest) for label $label"
+      - id: pick
+        env:
+          LABEL: ${{ steps.vm.outputs.label }}
+          HOSTED: ${{ inputs.hosted }}
+        run: |
+          if [ -n "$LABEL" ]; then
+            echo "runs-on=[\"self-hosted\",\"$LABEL\"]" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::running on GitHub-hosted $HOSTED"
+            echo "runs-on=\"$HOSTED\"" >> "$GITHUB_OUTPUT"
+          fi
