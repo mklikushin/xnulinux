@@ -12,7 +12,7 @@ import struct, sys, zlib
 def read_frame(f):
     end = f.seek(0, 2)
     if end < 16:
-        sys.exit("no frame trailer")
+        sys.exit(f'{src}: {end} bytes, no frame')
     for _ in range(100):
         f.seek(end - 16)
         before = f.read(16)
@@ -20,14 +20,16 @@ def read_frame(f):
             continue
         seq, w, h = struct.unpack('<QII', before)
         size = w * h * 4
-        if not seq or seq & 1 or not 0 < size <= end - 16:
+        if not w or not h or size > end - 16:
+            sys.exit(f'{src}: no frame of {w} x {h} in {end} bytes')
+        if not seq or seq & 1:
             continue
         f.seek(0)
         pixels = f.read(size)
         f.seek(end - 16)
         if len(pixels) == size and f.read(16) == before:
             return pixels, w, h
-    sys.exit("no complete frame in 100 reads")
+    sys.exit(f'{src}: no whole frame in 100 reads')
 
 
 src, out = sys.argv[1:]
