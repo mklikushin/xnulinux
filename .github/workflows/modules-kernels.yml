@@ -4,6 +4,7 @@
 name: modules on Ubuntu 24.04's kernels
 on:
   push:
+    branches: [main]   # a branch is checked by its pull request
   pull_request:
 permissions:
   contents: read

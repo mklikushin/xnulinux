@@ -37,8 +37,8 @@
 #      roles/compute.imageUser in radius-ci-runners). It cannot change images, the orchestrator or any other project.
 #   5. The VM has no external address (the project's org policy denies them), no inbound firewall rule and no route
 #      to the internet; its own service account can touch only the canary bucket's objects.
-#   6. Cost and leaks: at most 2 canaries at once (this workflow waits for a slot; the project's CPU quota is 32 =
-#      two c4a-standard-16), a GCE max-run-duration that deletes the VM after VM_TTL_MINUTES whatever the workflow
+#   6. Cost and leaks: at most 2 canaries at once (a run creates its VM, keeps it only if it is one of the 2 oldest
+#      canary VMs and otherwise deletes it and waits), a GCE max-run-duration that deletes the VM after VM_TTL_MINUTES whatever the workflow
 #      does, a delete step that runs on success, failure and cancellation, a half-hourly sweeper
 #      (canary-sweeper.yml), and a 7-day lifecycle rule on the bucket.
 #   7. Every action is pinned to a full commit SHA; the token is contents: read unless a job says otherwise.
@@ -206,38 +206,44 @@ jobs:
           service_account: ${{ env.GCP_SERVICE_ACCOUNT }}
           create_credentials_file: true
           export_environment_variables: true
-      - name: Wait for a canary slot (at most ${{ env.MAX_CANARIES }} at once)
-        timeout-minutes: 45
+      - name: Take a canary slot and create the VM (at most ${{ env.MAX_CANARIES }} at once)
+        timeout-minutes: 60
         run: |
-          while :; do
-            n=$(gcloud compute instances list --project="$GCP_PROJECT" --filter='labels.xnu-canary=true' --format='value(name)' | wc -l)
-            [ "$n" -lt "$MAX_CANARIES" ] && break
-            echo "$(date -u +%T) $n canaries running; waiting for a slot"; sleep 30
-          done
-          echo "$n canary VM(s) running: starting"
-      - name: Create the VM
-        timeout-minutes: 30
-        run: |
+          canaries() { gcloud compute instances list --project="$GCP_PROJECT" --filter='labels.xnu-canary=true' \
+            --format='value(creationTimestamp,name)' | sort; }
           image=$(gcloud compute images describe-from-family "$IMAGE_FAMILY" --project="$IMAGE_PROJECT" --format='value(name)')
           echo "image: $IMAGE_PROJECT/$image"
           echo "IMAGE=$image" >> "$GITHUB_ENV"
           # (the shutdown script lets the startup script run even when the image's runner agent shuts the VM down first;
           # ci-broker-url points at an address nobody answers so that agent waits instead of giving up at once)
-          until gcloud compute instances create "$VM" --project="$GCP_PROJECT" --zone="$GCP_ZONE" \
-              --machine-type="$MACHINE_TYPE" --image="projects/$IMAGE_PROJECT/global/images/$image" \
-              --boot-disk-type=hyperdisk-balanced --boot-disk-size=160GB --boot-disk-auto-delete \
-              --subnet=canary-us-central1 --no-address \
-              --shielded-vtpm --shielded-integrity-monitoring --no-shielded-secure-boot \
-              --service-account="$VM_SERVICE_ACCOUNT" --scopes=https://www.googleapis.com/auth/devstorage.read_write \
-              --max-run-duration="${VM_TTL_MINUTES}m" --instance-termination-action=DELETE \
-              --labels="xnu-canary=true,gh-run=${GITHUB_RUN_ID},gh-attempt=${GITHUB_RUN_ATTEMPT}" \
-              --metadata="block-project-ssh-keys=true,enable-oslogin=false,ci-broker-url=http://10.60.0.250:9,canary-bucket=${BUCKET},canary-prefix=${PREFIX},canary-kc=${KC},canary-boot-cycles=${BOOT_CYCLES},canary-memverify-gib=4,canary-observe-seconds=60" \
-              --metadata-from-file=startup-script=.github/canary/vm-canary.sh,shutdown-script=.github/canary/unblock-shutdown.sh \
-              2> create.err; do
-            cat create.err
-            # another canary took the last of the project's CPU quota since the slot check: wait and try again
-            grep -qiE 'quota|ZONE_RESOURCE_POOL_EXHAUSTED|resource.*not available' create.err || exit 1
-            sleep 60
+          # A slot is taken by creating the VM and then checking it is among the MAX_CANARIES oldest canary VMs; one
+          # that is not deletes itself and waits again. (Counting first and creating after lets two runs that count at
+          # the same moment both start: three VMs ran at once that way.)
+          while :; do
+            while [ "$(canaries | wc -l)" -ge "$MAX_CANARIES" ]; do
+              echo "$(date -u +%T) $(canaries | wc -l) canaries running; waiting for a slot"; sleep 30
+            done
+            until gcloud compute instances create "$VM" --project="$GCP_PROJECT" --zone="$GCP_ZONE" \
+                --machine-type="$MACHINE_TYPE" --image="projects/$IMAGE_PROJECT/global/images/$image" \
+                --boot-disk-type=hyperdisk-balanced --boot-disk-size=160GB --boot-disk-auto-delete \
+                --subnet=canary-us-central1 --no-address \
+                --shielded-vtpm --shielded-integrity-monitoring --no-shielded-secure-boot \
+                --service-account="$VM_SERVICE_ACCOUNT" --scopes=https://www.googleapis.com/auth/devstorage.read_write \
+                --max-run-duration="${VM_TTL_MINUTES}m" --instance-termination-action=DELETE \
+                --labels="xnu-canary=true,gh-run=${GITHUB_RUN_ID},gh-attempt=${GITHUB_RUN_ATTEMPT}" \
+                --metadata="block-project-ssh-keys=true,enable-oslogin=false,ci-broker-url=http://10.60.0.250:9,canary-bucket=${BUCKET},canary-prefix=${PREFIX},canary-kc=${KC},canary-boot-cycles=${BOOT_CYCLES},canary-memverify-gib=4,canary-observe-seconds=60" \
+                --metadata-from-file=startup-script=.github/canary/vm-canary.sh,shutdown-script=.github/canary/unblock-shutdown.sh \
+                2> create.err; do
+              cat create.err
+              # another canary took the last of the project's CPU quota since the slot check: wait and try again
+              grep -qiE 'quota|ZONE_RESOURCE_POOL_EXHAUSTED|resource.*not available' create.err || exit 1
+              sleep 60
+            done
+            rank=$(canaries | awk -v vm="$VM" '$2 == vm { print NR }')
+            [ -n "$rank" ] && [ "$rank" -le "$MAX_CANARIES" ] && break
+            echo "$(date -u +%T) $VM is canary number ${rank:-?} (more than $MAX_CANARIES started at once): deleting it and waiting"
+            gcloud compute instances delete "$VM" --project="$GCP_PROJECT" --zone="$GCP_ZONE" --quiet
+            sleep $((30 + RANDOM % 60))
           done
           echo "created $VM ($MACHINE_TYPE, $GCP_ZONE), deleted by GCE after ${VM_TTL_MINUTES} min at the latest"
       - name: Follow the VM
@@ -295,7 +301,7 @@ jobs:
           gcloud compute instances describe "$VM" --project="$GCP_PROJECT" --zone="$GCP_ZONE" >/dev/null 2>&1 &&
             { echo "::error::$VM still exists"; exit 1; }
           left=$(gcloud compute disks list --project="$GCP_PROJECT" --filter="name=$VM" --format='value(name)')
-          [ -z "$left" ] || gcloud compute disks delete $left --project="$GCP_PROJECT" --zone="$GCP_ZONE" --quiet
+          [ -z "$left" ] || gcloud compute disks delete "$left" --project="$GCP_PROJECT" --zone="$GCP_ZONE" --quiet
           echo "no VM or disk named $VM is left"
 
   canary:
@@ -315,3 +321,13 @@ jobs:
           fi
           echo "build: $BUILD, vm: $VM"
           [ "$BUILD" = success ] && [ "$VM" = success ]
+      # This job only collects: it passes in seconds, but only on the summary the VM itself wrote after booting the PR's
+      # build (a skipped or ungated vm job leaves no summary, and this check fails).
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: canary-results
+          path: results
+      - name: The VM's own verdict
+        run: |
+          jq -e '.status == "pass"' results/summary.json
+          jq -r '"VM ran for \(.elapsed_s // "?") s; " + ([.results // {} | to_entries[] | "\(.key)=\(.value)"] | join(" "))' results/summary.json
