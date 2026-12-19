@@ -4,6 +4,7 @@
 name: free-kc
 on:
   push:
+    branches: [main]   # a branch is checked by its pull request
     paths:
       - .github/workflows/free-kc.yml
       - scripts/free-kc/**

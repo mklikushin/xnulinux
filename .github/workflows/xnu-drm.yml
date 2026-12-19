@@ -4,6 +4,7 @@
 name: xnu-drm
 on:
   push:
+    branches: [main]   # a branch is checked by its pull request
     paths: [.github/workflows/xnu-drm.yml, gpu/xnu-drm/**]
   pull_request:
     paths: [.github/workflows/xnu-drm.yml, gpu/xnu-drm/**]

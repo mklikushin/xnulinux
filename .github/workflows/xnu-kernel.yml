@@ -9,6 +9,7 @@
 name: xnu-kernel
 on:
   push:
+    branches: [main]   # a branch is checked by its pull request
     paths:
       - .github/workflows/xnu-kernel.yml
       - xnu-patches/**
@@ -34,8 +35,20 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
+  runner:
+    uses: ./.github/workflows/runner-vm.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      arch: arm64
+      cpus: 32
+      disk-gb: 150
+      minutes: 150
+      hosted: ubuntu-24.04-arm
   kernel:
-    runs-on: ubuntu-24.04-arm
+    needs: runner
+    runs-on: ${{ fromJSON(needs.runner.outputs.runs-on) }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

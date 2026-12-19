@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Deletes runner VMs (runner-vm.yml) that have powered off after their job, or that have lived longer than any job
+# may. Every runner VM also has a GCE max-run-duration, so this only shortens how long a stopped one keeps its disk.
+#
+# SECURITY: scheduled or dispatched runs on main only; authenticates as runner-ci through the same Workload
+# Identity provider as runner-vm.yml (file name runner-*, actor mklikushin), which may delete only xnu-runner-* VMs.
+name: runner-sweeper
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: runner-sweeper
+  cancel-in-progress: false
+jobs:
+  sweep:
+    if: github.repository == 'mklikushin/xnulinux' && github.actor == 'mklikushin' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
+        with:
+          workload_identity_provider: projects/786391197161/locations/global/workloadIdentityPools/github-xnulinux/providers/mklikushin-xnulinux
+          service_account: runner-ci@xnulinux-ci-canary.iam.gserviceaccount.com
+      - name: Delete stopped or overdue runner VMs
+        env:
+          GCP_PROJECT: xnulinux-ci-canary
+          GCP_ZONE: us-central1-b
+        run: |
+          set -euo pipefail
+          cutoff=$(date -u -d '-370 minutes' +%Y-%m-%dT%H:%M:%SZ)
+          gone=$(gcloud compute instances list --project="$GCP_PROJECT" \
+            --filter="name~^xnu-runner- AND (status=TERMINATED OR creationTimestamp<'$cutoff')" --format='value(name)')
+          [ -z "$gone" ] && { echo "nothing to delete"; exit 0; }
+          echo "$gone"
+          echo "$gone" | xargs gcloud compute instances delete --project="$GCP_PROJECT" --zone="$GCP_ZONE" --quiet

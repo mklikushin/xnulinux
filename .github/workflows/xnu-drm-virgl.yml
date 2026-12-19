@@ -5,6 +5,7 @@
 name: xnu-drm-virgl
 on:
   push:
+    branches: [main]   # a branch is checked by its pull request
     paths: [.github/workflows/xnu-drm-virgl.yml, gpu/xnu-drm/**, gpu/venus/virglrenderer-patches/**, tools/dgx-spark/gpu/build-virglrenderer.sh]
   pull_request:
     paths: [.github/workflows/xnu-drm-virgl.yml, gpu/xnu-drm/**, gpu/venus/virglrenderer-patches/**, tools/dgx-spark/gpu/build-virglrenderer.sh]
