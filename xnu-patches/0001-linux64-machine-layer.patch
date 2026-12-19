@@ -1988,9 +1988,9 @@ index ac1713e..6c10f36 100644
 +unsigned int linux64_el0_caps;
 +const unsigned int linux64_abi_version = LINUX64_ABI_VERSION;
 +unsigned int linux64_host_abi_version;
-+unsigned int linux64_vint[LINUX64_CPU_SLOTS];
-+unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS];
-+unsigned long linux64_dbg[LINUX64_NCOUNTERS];
++unsigned int linux64_vint[LINUX64_CPU_SLOTS * 16];
++unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS * LINUX64_IPI_STRIDE];
++unsigned long linux64_dbg[LINUX64_CPU_SLOTS * LINUX64_NCOUNTERS];
 +
 +void linux64_el0_icache_flush(unsigned long va, unsigned long size);
 +void
@@ -2325,7 +2325,7 @@ index b65f76c..b5a9791 100644
 +		 */
 +		if (linux64_hook) {
 +			unsigned int slot = linux64_cpu_slot();
-+			boolean_t was = linux64_vint[slot] ? TRUE : FALSE;
++			boolean_t was = linux64_vint[slot * 16] ? TRUE : FALSE;
 +			if (enable && !was) {
 +				/*
 +				 * Kernel code that runs long without going to user space or idle never sees a host interrupt
@@ -2334,13 +2334,13 @@ index b65f76c..b5a9791 100644
 +				 * interrupts every 2 ms and deliver XNU's timer if it is due, as the IRQ path does; and take an
 +				 * IPI another CPU sent.
 +				 */
-+				static uint64_t linux64_last_kyield[LINUX64_CPU_SLOTS];
++				static uint64_t linux64_last_kyield[LINUX64_CPU_SLOTS * 8];
 +				uint64_t now = mach_absolute_time();
 +				cpu_data_t *cdp = thread->machine.CpuDatap;
 +				if (cdp->cpu_int_state == NULL) {
-+					if (now - linux64_last_kyield[slot] > 48000) {
++					if (now - linux64_last_kyield[slot * 8] > 48000) {
 +						extern void rtclock_intr(unsigned int);
-+						linux64_last_kyield[slot] = now;
++						linux64_last_kyield[slot * 8] = now;
 +						/*
 +						 * Not with preemption off (a spinlock held): Linux may reschedule this CPU's thread
 +						 * away for as long as it likes, and every other CPU spins on the lock until XNU's
@@ -2362,9 +2362,9 @@ index b65f76c..b5a9791 100644
 +					}
 +				}
 +				/* ast_taken_kernel may have switched this thread out: it can be back on another CPU */
-+				linux64_vint[linux64_cpu_slot()] = 1;
++				linux64_vint[linux64_cpu_slot() * 16] = 1;
 +			} else if (!enable) {
-+				linux64_vint[slot] = 0;
++				linux64_vint[slot * 16] = 0;
 +			}
 +			return was;
 +		}
@@ -2391,27 +2391,27 @@ index b65f76c..b5a9791 100644
 + * CPU's interrupts (LINUX64_CALL_PREEMPTED). Nothing of XNU's runs here (no IPI, no AST): the spinning code may hold
 + * per-CPU lock state that a context switch would break.
 + */
-+static uint64_t linux64_last_relax[LINUX64_CPU_SLOTS];
++static uint64_t linux64_last_relax[LINUX64_CPU_SLOTS * 8];
 +void
 +linux64_spin_relax(void)
 +{
 +	unsigned int slot = linux64_cpu_slot();
 +	uint64_t now = mach_absolute_time();
 +
-+	if (now - linux64_last_relax[slot] < 24000) {     /* ~1 ms of the 24 MHz timebase */
++	if (now - linux64_last_relax[slot * 8] < 24000) {     /* ~1 ms of the 24 MHz timebase */
 +		return;
 +	}
-+	linux64_last_relax[slot] = now;
++	linux64_last_relax[slot * 8] = now;
 +	linux64_call2(LINUX64_CALL_PREEMPTED, 1, 0);
 +	/*
 +	 * Spinning with XNU's interrupts enabled, a CPU takes another CPU's IPI on hardware (its FIQ): the other may be
 +	 * waiting for exactly that (a cross-call's acknowledgment) before it lets go of what this one spins on. Take a
 +	 * pending one here as the FIQ would, interrupts off around the handler; no AST, no context switch.
 +	 */
-+	if (linux64_vint[slot] && getCpuDatap()->cpu_int_state == NULL) {
-+		linux64_vint[slot] = 0;
++	if (linux64_vint[slot * 16] && getCpuDatap()->cpu_int_state == NULL) {
++		linux64_vint[slot * 16] = 0;
 +		linux64_ipi_take();
-+		linux64_vint[slot] = 1;
++		linux64_vint[slot * 16] = 1;
 +	}
 +}
 +
@@ -2420,7 +2420,7 @@ index b65f76c..b5a9791 100644
 +{
 +	unsigned int slot = linux64_cpu_slot();
 +
-+	if (os_atomic_load(&linux64_ipi_pending[slot], relaxed) && os_atomic_xchg(&linux64_ipi_pending[slot], 0, acquire)) {
++	if (os_atomic_load(&linux64_ipi_pending[slot * LINUX64_IPI_STRIDE], relaxed) && os_atomic_xchg(&linux64_ipi_pending[slot * LINUX64_IPI_STRIDE], 0, acquire)) {
 +		cpu_signal_handler();
 +	}
 +	/* the host's events come as an interrupt of the boot CPU's: its pending word, and what for in linux64_host_events */
@@ -2439,7 +2439,7 @@ index b65f76c..b5a9791 100644
 +		return;
 +	}
 +	mpidr = target->cpu_phys_id;
-+	os_atomic_store(&linux64_ipi_pending[LINUX64_CPU_SLOT(mpidr)], 1, release);
++	os_atomic_store(&linux64_ipi_pending[LINUX64_CPU_SLOT(mpidr) * LINUX64_IPI_STRIDE], 1, release);
 +	linux64_call2(LINUX64_CALL_IPI, mpidr, 0);
 +}
 +
@@ -4699,7 +4699,7 @@ index d10d7a1..91f6577 100644
 +		linux64_dump_threads();	/* the host asked: who is blocked, and where */
 +	}
 +	linux64_count(LINUX64_CTR_HOST_IDLE);
-+	linux64_call2(LINUX64_CALL_IDLE, ns, (unsigned long)&linux64_ipi_pending[linux64_cpu_slot()]);
++	linux64_call2(LINUX64_CALL_IDLE, ns, (unsigned long)&linux64_ipi_pending[linux64_cpu_slot() * LINUX64_IPI_STRIDE]);
 +	cpu_data_ptr->cpu_decrementer = -1;
 +	rtclock_intr(FALSE);
 +	linux64_ipi_take();		/* what woke the host's idle call early, if it was another CPU */
@@ -6037,7 +6037,7 @@ index d8f1b19..c257ecf 100644
 +static long long linux64_svc_num;
 +
 +/* LINUX64: user-space exceptions by class for the host (linux64_abi.h, LINUX64_EL0_CLASSES) */
-+uint64_t linux64_el0_stat[LINUX64_EL0_CPUS][2][LINUX64_EL0_CLASSES];
++uint64_t linux64_el0_stat[LINUX64_EL0_CPUS][2][LINUX64_STAT_STRIDE] __attribute__((aligned(64)));
 +
 +struct linux64_el0_pcpu {
 +	uint64_t fpu_tid;
@@ -6140,7 +6140,7 @@ index d8f1b19..c257ecf 100644
 +		kprintf("linux64: [%d] svc %lld -> x0 0x%llx x1 0x%llx%s\n", proc_selfpid(), linux64_svc_num, get_saved_state_reg(thread->machine.upcb, 0),
 +		    get_saved_state_reg(thread->machine.upcb, 1), (get_saved_state_cpsr(thread->machine.upcb) & PSR64_C) ? " (error)" : "");
 +	}
-+	if (reported++ == 0) {
++	if (__improbable(!os_atomic_load(&reported, relaxed)) && os_atomic_cmpxchg(&reported, 0, 1, relaxed)) {
 +		linux64_call2(LINUX64_CALL_USER_ENTER, get_saved_state_pc(thread->machine.upcb), 0);
 +	}
 +	/*
@@ -6291,7 +6291,7 @@ index d8f1b19..c257ecf 100644
 +			rtclock_intr(TRUE);
 +			cdp->cpu_int_state = NULL;
 +		}
-+		if (os_atomic_load(&linux64_ipi_pending[linux64_cpu_slot()], relaxed)) {	/* another CPU's IPI, as sleh_fiq takes it */
++		if (os_atomic_load(&linux64_ipi_pending[linux64_cpu_slot() * LINUX64_IPI_STRIDE], relaxed)) {	/* another CPU's IPI, as sleh_fiq takes it */
 +			cdp->cpu_int_state = ss;
 +			linux64_ipi_take();
 +			cdp->cpu_int_state = NULL;
