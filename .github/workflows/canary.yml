@@ -251,12 +251,13 @@ jobs:
                 { echo "::error::the VM is gone before it reported"; exit 1; }
               sleep 20; continue; }
             # the startup script's own lines (and the shutdown script's), without the rest of the console
+            # (the console has each line twice: from the script runner and from the journal)
             jq -r '.contents' serial.json | grep -aE '(startup|shutdown)-script: ' |
-              sed -E 's/^.*(startup|shutdown)-script: //' || true
+              sed -E 's/^.*(startup|shutdown)-script: //' | uniq || true
             start=$(jq -r '.next // empty' serial.json); start=${start:-0}
             sleep 20
           done
-          echo "the VM reported"
+          echo "the VM reported (its whole log is canary.log in the canary-results artifact)"
       - name: Results
         id: results
         if: always()
@@ -288,13 +289,14 @@ jobs:
       - name: Delete the VM
         if: always()
         run: |
-          gcloud compute instances delete "$VM" --project="$GCP_PROJECT" --zone="$GCP_ZONE" --delete-disks=all --quiet 2>&1 |
-            grep -v 'was not found' || true
+          if gcloud compute instances describe "$VM" --project="$GCP_PROJECT" --zone="$GCP_ZONE" >/dev/null 2>&1; then
+            gcloud compute instances delete "$VM" --project="$GCP_PROJECT" --zone="$GCP_ZONE" --delete-disks=all --quiet
+          else echo "$VM was never created or is already gone"; fi
           gcloud compute instances describe "$VM" --project="$GCP_PROJECT" --zone="$GCP_ZONE" >/dev/null 2>&1 &&
             { echo "::error::$VM still exists"; exit 1; }
           left=$(gcloud compute disks list --project="$GCP_PROJECT" --filter="name=$VM" --format='value(name)')
           [ -z "$left" ] || gcloud compute disks delete $left --project="$GCP_PROJECT" --zone="$GCP_ZONE" --quiet
-          echo "deleted $VM and its disk"
+          echo "no VM or disk named $VM is left"
 
   canary:
     needs: [trust, build, vm]
