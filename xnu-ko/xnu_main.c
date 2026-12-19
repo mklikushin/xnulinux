@@ -3307,6 +3307,19 @@ static void *xnu_fb_chunk_va(u64_t off, u64_t *avail_out)
 	return fki_phys_to_virt(hpa + coff);
 }
 
+static int fb_pixels(void *f, const unsigned char *p, unsigned long len, u64_t pos)
+{
+	while (len) {
+		long n = fki_file_pwrite(f, p, len, pos);
+		if (n <= 0 || (unsigned long)n > len)
+			return -1;
+		p += n;
+		pos += n;
+		len -= n;
+	}
+	return 0;
+}
+
 static int fb_fn(void *arg)
 {
 	void *f = fki_file_open(fb_dump, 1, 0);
@@ -3351,7 +3364,8 @@ static int fb_fn(void *arg)
 		tail.seq++;
 		tail.width = width;
 		tail.height = height;
-		fki_file_pwrite(f, &tail, sizeof(tail), FB_SIZE);
+		if (fki_file_pwrite(f, &tail, sizeof(tail), FB_SIZE) != sizeof(tail))
+			goto failed;
 		__sync_synchronize();
 		if (sparse_mem) {
 			u64_t total = (u64_t)width * height * 4, pos = 0;
@@ -3360,18 +3374,21 @@ static int fb_fn(void *arg)
 				void *p = xnu_fb_chunk_va(pos, &avail);
 				u64_t n = total - pos;
 				if (!p || !avail)
-					break;
+					goto failed;
 				if (n > avail)
 					n = avail;
-				fki_file_pwrite(f, p, (unsigned long)n, pos);
+				if (fb_pixels(f, p, (unsigned long)n, pos))
+					goto failed;
 				pos += n;
 			}
 		} else {
-			fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off, (u64_t)width * height * 4, 0);
+			if (fb_pixels(f, (unsigned char *)img.region.va + fb_off, (u64_t)width * height * 4, 0))
+				goto failed;
 		}
 		__sync_synchronize();
 		tail.seq++;
-		fki_file_pwrite(f, &tail, sizeof(tail), FB_SIZE);
+		if (fki_file_pwrite(f, &tail, sizeof(tail), FB_SIZE) != sizeof(tail))
+			goto failed;
 #ifdef __KERNEL__
 		atomic64_inc(&fb_seq);
 		wake_up_interruptible(&fb_wait);
@@ -3379,6 +3396,10 @@ static int fb_fn(void *arg)
 	}
 	fki_file_close(f);
 	return 0;
+failed:
+	logs("xnu: incomplete fb_dump write, stopping dump worker");
+	fki_file_close(f);
+	return -1;
 }
 
 #ifdef __KERNEL__

@@ -467,6 +467,9 @@ class Session:
             since = t - last_push
             cur = None
             if is_chr or tail < 0:
+                if last is not None and since < min(min_gap, 0.5):
+                    time.sleep(min(min_gap, 0.5) - since)
+                    continue
                 cur = mm[:size]
             else:
                 for _ in range(6):
@@ -480,7 +483,9 @@ class Session:
                         break
                     buf = mm[:size]
                     if struct.unpack_from('<Q', mm, tail)[0] == s1:
-                        cur, last_seq = buf, s1
+                        cur = buf
+                        if buf == last or since >= min_gap or since > 0.5:
+                            last_seq = s1
                         break
                     time.sleep(0.0005)
             self.reads += 1
