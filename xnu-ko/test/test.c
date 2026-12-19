@@ -429,7 +429,7 @@ void xnu_fault_tramp(void) {}
 /* ---- images: file offset = address - KV ---- */
 #define KV 0xfffffff007004000ULL	/* where a kernel is linked */
 #define PG 0x4000UL
-static unsigned char file[8 * PG];	/* the image being made */
+static unsigned char file[24 * PG];	/* the image being made */
 static struct mh64 *mh;			/* its Mach-O header being filled, and where that header's next load command goes */
 static unsigned char *lc;
 static struct symtab_lc *st;
@@ -487,7 +487,7 @@ static void sym(const char *name, u64_t value)
 #define FIXUP (2 * PG + 0x100)
 #define EVENTS (2 * PG + 32)		/* linux64_host_events */
 #define PENDING (2 * PG + 0x400)	/* linux64_ipi_pending[LINUX64_CPU_SLOTS] */
-#define KERNEL_DATA_PAGES 5		/* room for linux64_ipi_pending[4096] (16 KB) plus metadata */
+#define KERNEL_DATA_PAGES 17		/* padded pending words plus metadata */
 #define KERNEL_SIZE ((2 + KERNEL_DATA_PAGES) * PG)
 #define TARGET (KV + PG)
 static void kernel(u64_t ts_addr, u32_t fixup)

@@ -54,17 +54,28 @@ linux64_cpu_slot(void)
 	return LINUX64_CPU_SLOT(mpidr);
 }
 
-/* Each CPU's interrupt-enable state: hardware interrupts stay masked while XNU runs; this flag is the virtual one */
-extern unsigned int linux64_vint[LINUX64_CPU_SLOTS];
-#define LINUX64_VINT linux64_vint[linux64_cpu_slot()]
-/* Each CPU's pending inter-processor interrupt (set by the sender, taken where XNU's interrupts are enabled again) */
-extern unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS];
+/*
+ * Each CPU slot's hot flags share one 64-byte cache line in linux64_ipi_pending[] (stride LINUX64_IPI_STRIDE):
+ *   [0] pending IPI (set by sender or xnu.ko via _linux64_ipi_pending, taken where XNU's interrupts are enabled again)
+ *   [1] virtual interrupt-enable flag (hardware interrupts stay masked while XNU runs)
+ *   [2] idle-polling flag (1 while this CPU polls its pending word before calling LINUX64_CALL_IDLE)
+ *   [3] paravirtual ticket-lock kick word (hvg_hc_wait_for_kick / hvg_hc_kick_cpu)
+ * Keeping all four in one 64-byte line per slot prevents cross-CPU false sharing without overflowing
+ * the kernel collection's __DATA budget.
+ */
+#define LINUX64_SLOT_IPI          0
+#define LINUX64_SLOT_VINT         1
+#define LINUX64_SLOT_IDLE_POLLING 2
+#define LINUX64_SLOT_PV_KICKED    3
+extern unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS * LINUX64_IPI_STRIDE] __attribute__((aligned(64)));
+#define LINUX64_SLOT_WORD(slot, field) (linux64_ipi_pending[(slot) * LINUX64_IPI_STRIDE + (field)])
+#define LINUX64_VINT LINUX64_SLOT_WORD(linux64_cpu_slot(), LINUX64_SLOT_VINT)
 /* The host's events not taken yet (LINUX64_EVENT_*): or'ed in by the host with the boot CPU's pending word, both atomically */
 extern unsigned int linux64_host_events;
 /* Host-to-guest network RX interrupt flag (set by xnu.ko on fki_net_xmit; delivered to wake XnuEthernet) */
 extern volatile unsigned int linux64_net_rx_irq;
 /* enum linux64_counter */
-extern unsigned long linux64_dbg[LINUX64_NCOUNTERS];
+extern unsigned long linux64_dbg[LINUX64_DBG_ROWS * LINUX64_NCOUNTERS];
 
 /*
  * A call into the host (enum linux64_call). The host's answer: 0 to go on.
@@ -81,7 +92,6 @@ linux64_call2(enum linux64_call call, unsigned long a1, unsigned long a2)
 	register unsigned long x0 __asm__("x0") = (unsigned long)call;
 	register unsigned long x1 __asm__("x1") = a1;
 	register unsigned long x2 __asm__("x2") = a2;
-	linux64_dbg[LINUX64_CTR_LAST_CALL] = (unsigned long)call;
 	if (linux64_hook) {
 		/* a plain blr: the hook is host code, not an XNU function pointer (no pointer authentication) */
 		__asm__ volatile ("blr %3"
@@ -128,7 +138,7 @@ linux64_random_uniform(__UINT64_TYPE__ bound)
 static inline void
 linux64_count(enum linux64_counter c)
 {
-	linux64_dbg[c]++;
+	linux64_dbg[(linux64_cpu_slot() & (LINUX64_DBG_ROWS - 1)) * LINUX64_NCOUNTERS + c]++;
 }
 
 /* osfmk/arm/arm_init.c */

@@ -23,7 +23,7 @@
 #ifndef _LINUX64_ABI_H_
 #define _LINUX64_ABI_H_
 
-#define LINUX64_ABI_VERSION 9
+#define LINUX64_ABI_VERSION 10
 
 enum linux64_call {
 	LINUX64_CALL_KERNEL_TABLES  = 210,	/* boot: a1 = XNU's kernel L1 table; the host installs its kernel-range entries */
@@ -363,6 +363,14 @@ struct linux64_input_event {
  */
 #define LINUX64_MPIDR_AFF_MASK 0xffffffULL
 #define LINUX64_CPU_SLOTS 4096
+#define LINUX64_IPI_STRIDE 16 /* unsigned ints per cache line */
+#define LINUX64_STAT_STRIDE 8 /* u64s per class group */
+/*
+ * Rows of linux64_dbg: a CPU counts in row (slot & (LINUX64_DBG_ROWS - 1)), so CPUs that differ in Aff0 and Aff1 have rows
+ * of their own (each 128 bytes, two cache lines); row 0 also holds the fields that are not counts. One row per slot
+ * would add 512 KiB to XNU's __DATA, more than the kernel collection leaves room for. The host adds up every row.
+ */
+#define LINUX64_DBG_ROWS 256
 #define LINUX64_CPU_SLOT(mpidr) \
 	((unsigned)(((mpidr) & 0xf) | (((mpidr) >> 4) & 0xf0) | (((mpidr) >> 8) & 0xf00)))
 static inline __UINT64_TYPE__
@@ -395,7 +403,7 @@ enum linux64_counter {
 	LINUX64_CTR_CPU_IDLE     = 2,	/* cpu_idle calls */
 	LINUX64_CTR_HOST_IDLE    = 3,	/* LINUX64_CALL_IDLE calls */
 	LINUX64_CTR_SWITCHES     = 4,	/* thread_invoke calls */
-	LINUX64_CTR_LAST_CALL    = 6,	/* the last enum linux64_call made */
+	LINUX64_CTR_LAST_CALL    = 6,	/* reserved, last call is tracked per CPU by the host */
 	LINUX64_CTR_RTCLOCK      = 7,	/* timer interrupts delivered */
 	LINUX64_CTR_THREAD       = 9,	/* the thread last switched to */
 	LINUX64_CTR_EL0_EXC      = 10,	/* exceptions from user space */

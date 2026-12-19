@@ -20,10 +20,10 @@ diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
 diff --git a/osfmk/arm64/arm64_hypercall.c b/osfmk/arm64/arm64_hypercall.c
 --- a/osfmk/arm64/arm64_hypercall.c
 +++ b/osfmk/arm64/arm64_hypercall.c
-@@ -292,12 +292,46 @@
- 
+@@ -292,12 +292,44 @@
+
  #else /* APPLEVIRTUALPLATFORM */
- 
+
 -bool
 -hvg_is_hcall_available(__unused hvg_hcall_code_t hcall)
 +#include <arm/cpu_data_internal.h>
@@ -35,8 +35,6 @@ diff --git a/osfmk/arm64/arm64_hypercall.c b/osfmk/arm64/arm64_hypercall.c
 + * the CPU and take its IPIs) until the holder's unlock kicks it, instead of spinning with every interrupt masked. The
 + * wait is bounded (1 ms) and may end early: the caller looks at the lock again either way.
 + */
-+static unsigned int linux64_pv_kicked[LINUX64_CPU_SLOTS];
-+
 +bool
 +hvg_is_hcall_available(hvg_hcall_code_t hcall)
  {
@@ -52,18 +50,18 @@ diff --git a/osfmk/arm64/arm64_hypercall.c b/osfmk/arm64/arm64_hypercall.c
 +	if (target == NULL) {
 +		return;
 +	}
-+	os_atomic_store(&linux64_pv_kicked[LINUX64_CPU_SLOT(target->cpu_phys_id)], 1, release);
++	os_atomic_store(&LINUX64_SLOT_WORD(LINUX64_CPU_SLOT(target->cpu_phys_id), LINUX64_SLOT_PV_KICKED), 1, release);
 +	linux64_call2(LINUX64_CALL_IPI, target->cpu_phys_id, 0);	/* the host wakes that CPU; no XNU IPI is pending */
  }
- 
+
 +void
 +hvg_hc_wait_for_kick(__unused unsigned int ien)
 +{
 +	unsigned int slot = linux64_cpu_slot();
 +
-+	if (!os_atomic_xchg(&linux64_pv_kicked[slot], 0, acquire)) {
-+		linux64_call2(LINUX64_CALL_IDLE, 1000000, (unsigned long)&linux64_pv_kicked[slot]);
-+		os_atomic_store(&linux64_pv_kicked[slot], 0, relaxed);
++	if (!os_atomic_xchg(&LINUX64_SLOT_WORD(slot, LINUX64_SLOT_PV_KICKED), 0, acquire)) {
++		linux64_call2(LINUX64_CALL_IDLE, 1000000, (unsigned long)&LINUX64_SLOT_WORD(slot, LINUX64_SLOT_PV_KICKED));
++		os_atomic_store(&LINUX64_SLOT_WORD(slot, LINUX64_SLOT_PV_KICKED), 0, relaxed);
 +	}
 +}
 +
