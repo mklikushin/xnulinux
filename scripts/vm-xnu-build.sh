@@ -51,6 +51,7 @@ A=toolchains/linux/appleclang; mkdir -p $A
 python3 compat/xnu-linux/scripts/setup-appleclang.py fetch --directory $A
 [ -d $A/apple-tools ] || python3 compat/xnu-linux/scripts/setup-appleclang.py extract --directory $A
 ls $A/apple-tools/Library/Developer/CommandLineTools/usr/lib/clang/*/lib/darwin/ | grep cc_kext
+python3 "$POC/scripts/vm-xnu-kdk.py"
 # the k27 tree first (setup-env's x12377 step makes it and runs its installhdrs at once), for decomment: it keeps getc()
 # in a char, so EOF never matches where char is unsigned (aarch64) and it spins forever
 python3 -c "import importlib.util as u; s = u.spec_from_file_location('setup_env', 'scripts/setup-env.py'); m = u.module_from_spec(s); s.loader.exec_module(m); m.kernel_tree()"

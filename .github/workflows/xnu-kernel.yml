@@ -15,6 +15,7 @@ on:
       - xnu-patches/**
       - kexts/**
       - scripts/vm-xnu-build.sh
+      - scripts/vm-xnu-kdk.py
       - scripts/vm-xnu-rebuild.sh
       - scripts/darwin-target-flags.txt
       - scripts/free-kc/**
@@ -25,6 +26,7 @@ on:
       - xnu-patches/**
       - kexts/**
       - scripts/vm-xnu-build.sh
+      - scripts/vm-xnu-kdk.py
       - scripts/vm-xnu-rebuild.sh
       - scripts/darwin-target-flags.txt
       - scripts/free-kc/**
