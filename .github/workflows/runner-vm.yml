@@ -124,8 +124,14 @@ jobs:
           case "$ARCH" in arm64) family=c4a; img=xnu-runner-arm64 ;; x64) family=c4; img=xnu-runner-x64 ;;
             *) echo "::error::arch $ARCH"; exit 1 ;; esac
           # VMs of earlier jobs that have powered off: delete them now rather than at the next sweep
-          gcloud compute instances list --project="$GCP_PROJECT" --filter='name~^xnu-runner- AND status=TERMINATED' \
-            --format='value(name)' | xargs -r gcloud compute instances delete --project="$GCP_PROJECT" --zone="$GCP_ZONE" --quiet --async || true
+          # (one DELETE request each, without waiting for GCE to finish)
+          at=$(gcloud auth print-access-token)
+          for old in $(gcloud compute instances list --project="$GCP_PROJECT" --filter='name~^xnu-runner- AND status=TERMINATED' \
+              --format='value(name)'); do
+            curl -fsS -o /dev/null -X DELETE -H "Authorization: Bearer $at" \
+              "https://compute.googleapis.com/compute/v1/projects/$GCP_PROJECT/zones/$GCP_ZONE/instances/$old" &&
+              echo "deleting $old (stopped after its job)" || true
+          done
 
           umask 077; key=$(mktemp)
           gcloud secrets versions access latest --secret="$APP_KEY_SECRET" --project="$GCP_PROJECT" > "$key"
