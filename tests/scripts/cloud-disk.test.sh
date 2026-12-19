@@ -8,6 +8,8 @@ cd "$T" || exit 1
 # shellcheck disable=SC1091
 . repo/tools/cloud/vm/build-disk-linux.lock
 dvm=work/macOS-DroidVM
+mkdir -p "$dvm/configs"
+cp "repo/tools/cloud/vm/macos-$MACOS_PROFILE.json" "$dvm/configs/"
 art=$dvm/artifacts/xnulinux-$MACOS_PROFILE
 mkdir -p "$dvm"/{sources/apfsprogs/mkapfs,toolchains/ipsw,sources/linux-apfs-rw} "$art"/{app-cryptex,dec} out bundle/Contents/{MacOS,Frameworks}
 touch "$dvm"/sources/linux-apfs-rw/apfs.ko bundle/Contents/{MacOS/XnuCpuMetal,Frameworks/libvulkan_lvp.dylib,Info.plist}
