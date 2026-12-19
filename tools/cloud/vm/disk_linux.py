@@ -50,7 +50,7 @@ COMPONENTS = ['StaticTrustCache', 'Cryptex1,SystemTrustCache', 'Cryptex1,AppTrus
 # never copied: APFS's transparent compression (the data arrives uncompressed) and the driver's own symlink attribute
 XATTR_SKIP = ['osx.com.apple.decmpfs', 'osx.com.apple.ResourceFork', 'osx.com.apple.fs.symlink']
 # scripts/mk-macvm-disk.sh's list: daemons of hardware the hosted system does not have
-DISABLE = ['com.apple.watchdogd', 'com.apple.iomfb_bics_daemon', 'com.apple.audiomxd', 'com.apple.audio.coreaudiod',
+DISABLE = ['com.apple.bluetoothd', 'com.apple.watchdogd', 'com.apple.iomfb_bics_daemon', 'com.apple.audiomxd', 'com.apple.audio.coreaudiod',
            'com.apple.PerfPowerServices', 'com.apple.PerfPowerServicesExtended', 'com.apple.oahd', 'com.apple.oahd-root-helper']
 # --tuning on: what docs/cloud-arm.md section 12 turns off for CPU rendering. cryptexd and locationd crashed repeatedly;
 # the rest is idle work for hardware or services the hosted system does not have.
