@@ -1,0 +1,315 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Cloud canary: the change's hosted kernel side on a real Google Cloud C4A VM, before it is merged.
+#
+#   trust   decides whether this run may touch the cloud at all (see SECURITY below). No credentials.
+#   build   on a GitHub-hosted arm64 runner: xnu.ko's loader tests (xnu-ko/test/run.sh); when the change touches the
+#           hosted kernel (xnu-patches, kexts, the kernel and collection scripts) the XNU kernel and the kernel
+#           collection with Apple's kexts from macOS 27.3's kernelcache (fetched from Apple at run time); the source tree
+#           and the collection go to the private canary bucket, never to a GitHub artifact (the collection holds
+#           Apple's code).
+#   vm      one c4a-standard-16 from the production CI image family (radius-ci-xnulinux-macos27, used read-only) in the
+#           separate project xnulinux-ci-canary; its startup script (.github/canary/vm-canary.sh) puts the change's tree
+#           and collection in place, boots the hosted macOS (fki.ko and xnu.ko built from the change), runs
+#           tests/hosted/run.sh, memverify, a Swift compile and BOOT_CYCLES reboots of the hosted system, and scans the
+#           kernel log. The VM is deleted at the end whatever happened.
+#   canary  the one required check: passes only when trust, build and vm all passed.
+#
+# How an agent uses it: push a branch of mklikushin/xnulinux and open a pull request to main (or `gh workflow run
+# canary.yml --ref BRANCH`). Read it with `gh pr checks N` / `gh run view RUN --log`; the VM's own output is in the
+# "Follow the VM" step and in the canary-results artifact (summary.json, hosted-tests.log, memverify.log,
+# boot-cycle.log, kernel-problems.log, kernel.log, canary.log).
+#
+# SECURITY (each gate on its own keeps a stranger out of Google Cloud; together they are defence in depth):
+#   1. Triggers: pull_request (never pull_request_target), push to main, workflow_dispatch. A fork's pull request runs
+#      only after a maintainer approves it (repository setting: approval for all outside contributors), with a
+#      read-only GITHUB_TOKEN and no id-token: GitHub never mints an OIDC token for a fork's pull request.
+#   2. The trust job: the cloud jobs run only for a pull request whose head branch is in this repository, a push to
+#      main or a manual run, and only when the actor is mklikushin. A fork's pull request gets the hosted checks and a
+#      failing "canary" check telling the maintainer to push the reviewed change to a branch here.
+#   3. Google Cloud accepts this repository's OIDC tokens only through Workload Identity Federation pool
+#      github-xnulinux / provider mklikushin-xnulinux in project xnulinux-ci-canary, whose attribute condition requires
+#      repository == mklikushin/xnulinux, repository_owner == mklikushin, actor == mklikushin (and their numeric ids),
+#      a GitHub-hosted runner, a workflow file named canary*, and event pull_request (to main), push to refs/heads/main,
+#      workflow_dispatch or schedule (on main). There are no service-account keys (the project forbids creating them).
+#   4. The identity it gets, canary-ci@xnulinux-ci-canary, can only create, read and delete VMs and disks in that
+#      project (custom role xnuCanaryVmOperator), attach the canary-vm service account, read and write objects of
+#      gs://xnulinux-ci-canary-artifacts, and use the radius-ci-xnulinux-macos27* images read-only (an IAM condition on
+#      roles/compute.imageUser in radius-ci-runners). It cannot change images, the orchestrator or any other project.
+#   5. The VM has no external address (the project's org policy denies them), no inbound firewall rule and no route
+#      to the internet; its own service account can touch only the canary bucket's objects.
+#   6. Cost and leaks: at most 2 canaries at once (this workflow waits for a slot; the project's CPU quota is 32 =
+#      two c4a-standard-16), a GCE max-run-duration that deletes the VM after VM_TTL_MINUTES whatever the workflow
+#      does, a delete step that runs on success, failure and cancellation, a half-hourly sweeper
+#      (canary-sweeper.yml), and a 7-day lifecycle rule on the bucket.
+#   7. Every action is pinned to a full commit SHA; the token is contents: read unless a job says otherwise.
+name: canary
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      kernel:
+        description: Build the hosted kernel collection even when the change does not touch it
+        type: boolean
+        default: false
+      boot_cycles:
+        description: Reboots of the hosted system after the tests
+        type: number
+        default: 2
+permissions:
+  contents: read
+concurrency:
+  group: canary-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+env:
+  GCP_PROJECT: xnulinux-ci-canary
+  GCP_ZONE: us-central1-b
+  WIF_PROVIDER: projects/786391197161/locations/global/workloadIdentityPools/github-xnulinux/providers/mklikushin-xnulinux
+  GCP_SERVICE_ACCOUNT: canary-ci@xnulinux-ci-canary.iam.gserviceaccount.com
+  VM_SERVICE_ACCOUNT: canary-vm@xnulinux-ci-canary.iam.gserviceaccount.com
+  BUCKET: xnulinux-ci-canary-artifacts
+  IMAGE_PROJECT: radius-ci-runners
+  IMAGE_FAMILY: radius-ci-xnulinux-macos27
+  # the commit /opt/xnulinux of the image family's current image was built from: a change whose diff from it touches
+  # the hosted kernel gets its own kernel collection (vm-canary.sh reports the image's commit; update this when the
+  # image is rolled)
+  IMAGE_SOURCE_COMMIT: d6d070060453f26197ce1310006b23c59ab9ed91
+  MACHINE_TYPE: c4a-standard-16
+  MAX_CANARIES: 2
+  VM_TTL_MINUTES: 75
+jobs:
+  trust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      trusted: ${{ steps.t.outputs.trusted }}
+    steps:
+      - id: t
+        env:
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          REF: ${{ github.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          ok=false; why="actor $ACTOR (triggered by $TRIGGERING_ACTOR), event $EVENT"
+          if [ "$REPO" = mklikushin/xnulinux ] && [ "$ACTOR" = mklikushin ] && [ "$TRIGGERING_ACTOR" = mklikushin ]; then
+            case "$EVENT" in
+              pull_request) [ "$HEAD_REPO" = "$REPO" ] && ok=true || why="$why: the pull request's branch is in $HEAD_REPO" ;;
+              push) [ "$REF" = refs/heads/main ] && ok=true ;;
+              workflow_dispatch) ok=true ;;
+            esac
+          fi
+          echo "trusted=$ok" >> "$GITHUB_OUTPUT"
+          echo "trusted=$ok ($why)"
+
+  build:
+    needs: trust
+    if: needs.trust.outputs.trusted == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      kc: ${{ steps.what.outputs.kc }}
+      prefix: ${{ steps.what.outputs.prefix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: What to build
+        id: what
+        env:
+          FORCE_KC: ${{ inputs.kernel || false }}
+        run: |
+          echo "prefix=runs/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+          git cat-file -e "$IMAGE_SOURCE_COMMIT^{commit}" || { echo "::error::$IMAGE_SOURCE_COMMIT is not in this history"; exit 1; }
+          changed=$(git diff --name-only "$IMAGE_SOURCE_COMMIT" HEAD -- xnu-patches kexts scripts/vm-xnu-build.sh \
+            scripts/vm-xnu-rebuild.sh scripts/kclink scripts/apple-kc scripts/free-kc scripts/darwin-target-flags.txt \
+            scripts/kc-amfi-platform.py)
+          kc=0; { [ -n "$changed" ] || [ "$FORCE_KC" = true ]; } && kc=1
+          echo "kc=$kc" >> "$GITHUB_OUTPUT"
+          echo "head $(git rev-parse HEAD); image tree $IMAGE_SOURCE_COMMIT; kernel collection: $([ $kc = 1 ] && echo build || echo the image\'s)"
+          [ -z "$changed" ] || { echo "kernel-side changes:"; echo "$changed"; }
+      - name: xnu.ko's loader in user space (AddressSanitizer)
+        run: xnu-ko/test/run.sh
+      - name: Room for the kernel build
+        if: steps.what.outputs.kc == '1'
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache &
+          sudo apt-get update -qq && sudo apt-get install -y -qq lzfse >/dev/null
+          wait; df -h / | tail -1
+      - name: XNU kernel (scripts/vm-xnu-build.sh, XNU_ASSERTIONS=0 as in the image)
+        if: steps.what.outputs.kc == '1'
+        run: |
+          sudo mkdir -p /lib/firmware/xnu
+          XNU_ASSERTIONS=0 scripts/vm-xnu-build.sh > "$RUNNER_TEMP/build.log" 2>&1 || { tail -80 "$RUNNER_TEMP/build.log"; exit 1; }
+          grep -E '^(applied|kernel:|collection:)|kext .* failed' "$RUNNER_TEMP/build.log" || true
+          if grep -E 'kext .* failed to build' "$RUNNER_TEMP/build.log"; then exit 1; fi
+      - name: Kernel collection with Apple's kexts (macOS 27.3 kernelcache from Apple)
+        if: steps.what.outputs.kc == '1'
+        run: |
+          url=$(python3 -c 'import json; print(json.load(open("scripts/apple-kc/macos.json"))["ipsw"])')
+          mkdir -p ~/w/dvm/out/kc
+          python3 scripts/apple-kc/im4p.py "$url" ~/w/dvm/out/kc/kc27.bin
+          XNU_ASSERTIONS=0 AMFI_PLATFORM=27 scripts/vm-xnu-rebuild.sh > "$RUNNER_TEMP/rebuild.log" 2>&1 ||
+            { tail -60 "$RUNNER_TEMP/rebuild.log"; exit 1; }
+          grep -E '^(wrote|kernel:|collection:)|vtable check' "$RUNNER_TEMP/rebuild.log" || true
+          test -s /lib/firmware/xnu/kc.bin && test -s /lib/firmware/xnu/kernel.macho
+          [ /lib/firmware/xnu/kc.bin -nt "$RUNNER_TEMP/build.log" ] || { echo "kc.bin is older than this build"; exit 1; }
+          sha256sum /lib/firmware/xnu/kc.bin /lib/firmware/xnu/kernel.macho
+      - name: Pack
+        env:
+          KC: ${{ steps.what.outputs.kc }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/up"
+          git archive --format=tar.gz -o "$RUNNER_TEMP/up/src.tar.gz" HEAD
+          [ "$KC" != 1 ] || sudo tar -czf "$RUNNER_TEMP/up/kc.tar.gz" -C /lib/firmware/xnu kc.bin kernel.macho
+          ls -la "$RUNNER_TEMP/up"
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.GCP_SERVICE_ACCOUNT }}
+          create_credentials_file: true
+          export_environment_variables: true
+      - name: Upload to the canary bucket
+        env:
+          PREFIX: ${{ steps.what.outputs.prefix }}
+        run: gcloud storage cp "$RUNNER_TEMP"/up/* "gs://$BUCKET/$PREFIX/"
+
+  vm:
+    needs: [trust, build]
+    if: needs.trust.outputs.trusted == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PREFIX: ${{ needs.build.outputs.prefix }}
+      KC: ${{ needs.build.outputs.kc }}
+      VM: xnu-canary-${{ github.run_id }}-${{ github.run_attempt }}
+      BOOT_CYCLES: ${{ inputs.boot_cycles || 2 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          sparse-checkout: .github/canary
+          persist-credentials: false
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.GCP_SERVICE_ACCOUNT }}
+          create_credentials_file: true
+          export_environment_variables: true
+      - name: Wait for a canary slot (at most ${{ env.MAX_CANARIES }} at once)
+        timeout-minutes: 45
+        run: |
+          while :; do
+            n=$(gcloud compute instances list --project="$GCP_PROJECT" --filter='labels.xnu-canary=true' --format='value(name)' | wc -l)
+            [ "$n" -lt "$MAX_CANARIES" ] && break
+            echo "$(date -u +%T) $n canaries running; waiting for a slot"; sleep 30
+          done
+          echo "$n canary VM(s) running: starting"
+      - name: Create the VM
+        timeout-minutes: 30
+        run: |
+          image=$(gcloud compute images describe-from-family "$IMAGE_FAMILY" --project="$IMAGE_PROJECT" --format='value(name)')
+          echo "image: $IMAGE_PROJECT/$image"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          # (the shutdown script lets the startup script run even when the image's runner agent shuts the VM down first;
+          # ci-broker-url points at an address nobody answers so that agent waits instead of giving up at once)
+          until gcloud compute instances create "$VM" --project="$GCP_PROJECT" --zone="$GCP_ZONE" \
+              --machine-type="$MACHINE_TYPE" --image="projects/$IMAGE_PROJECT/global/images/$image" \
+              --boot-disk-type=hyperdisk-balanced --boot-disk-size=160GB --boot-disk-auto-delete \
+              --subnet=canary-us-central1 --no-address \
+              --shielded-vtpm --shielded-integrity-monitoring --no-shielded-secure-boot \
+              --service-account="$VM_SERVICE_ACCOUNT" --scopes=https://www.googleapis.com/auth/devstorage.read_write \
+              --max-run-duration="${VM_TTL_MINUTES}m" --instance-termination-action=DELETE \
+              --labels="xnu-canary=true,gh-run=${GITHUB_RUN_ID},gh-attempt=${GITHUB_RUN_ATTEMPT}" \
+              --metadata="block-project-ssh-keys=true,enable-oslogin=false,ci-broker-url=http://10.60.0.250:9,canary-bucket=${BUCKET},canary-prefix=${PREFIX},canary-kc=${KC},canary-boot-cycles=${BOOT_CYCLES},canary-memverify-gib=4,canary-observe-seconds=60" \
+              --metadata-from-file=startup-script=.github/canary/vm-canary.sh,shutdown-script=.github/canary/unblock-shutdown.sh \
+              2> create.err; do
+            cat create.err
+            # another canary took the last of the project's CPU quota since the slot check: wait and try again
+            grep -qiE 'quota|ZONE_RESOURCE_POOL_EXHAUSTED|resource.*not available' create.err || exit 1
+            sleep 60
+          done
+          echo "created $VM ($MACHINE_TYPE, $GCP_ZONE), deleted by GCE after ${VM_TTL_MINUTES} min at the latest"
+      - name: Follow the VM
+        timeout-minutes: 70
+        run: |
+          start=0
+          while ! gcloud storage objects describe "gs://$BUCKET/$PREFIX/done.json" >/dev/null 2>&1; do
+            gcloud compute instances get-serial-port-output "$VM" --project="$GCP_PROJECT" --zone="$GCP_ZONE" \
+              --start="$start" --format=json > serial.json 2>/dev/null || {
+              gcloud compute instances describe "$VM" --project="$GCP_PROJECT" --zone="$GCP_ZONE" >/dev/null 2>&1 ||
+                { echo "::error::the VM is gone before it reported"; exit 1; }
+              sleep 20; continue; }
+            # the startup script's own lines (and the shutdown script's), without the rest of the console
+            jq -r '.contents' serial.json | grep -aE '(startup|shutdown)-script: ' |
+              sed -E 's/^.*(startup|shutdown)-script: //' || true
+            start=$(jq -r '.next // empty' serial.json); start=${start:-0}
+            sleep 20
+          done
+          echo "the VM reported"
+      - name: Results
+        id: results
+        if: always()
+        run: |
+          mkdir -p results
+          gcloud storage cp -r "gs://$BUCKET/$PREFIX/results/*" results/ 2>/dev/null || true
+          if [ ! -s results/summary.json ]; then echo "::error::no summary from the VM"; exit 1; fi
+          cat results/summary.json
+          for f in hosted-tests memverify swift boot-cycle kernel-problems; do
+            [ -s "results/$f.log" ] && { echo "--- $f"; cat "results/$f.log"; }
+          done
+          status=$(python3 -c 'import json; print(json.load(open("results/summary.json"))["status"])')
+          echo "## canary: $status" >> "$GITHUB_STEP_SUMMARY"
+          python3 - >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json
+          s = json.load(open('results/summary.json'))
+          print(f"image tree `{s['image_source_commit']}`, kernel collection {s['kernel_collection']}, {s['elapsed_s']} s on the VM\n")
+          print('| check | result |\n|---|---|')
+          for k, v in sorted(s['results'].items()):
+              print(f'| {k} | {v} |')
+          PY
+          [ "$status" = pass ]
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: canary-results
+          path: results/
+          if-no-files-found: ignore
+      - name: Delete the VM
+        if: always()
+        run: |
+          gcloud compute instances delete "$VM" --project="$GCP_PROJECT" --zone="$GCP_ZONE" --delete-disks=all --quiet 2>&1 |
+            grep -v 'was not found' || true
+          gcloud compute instances describe "$VM" --project="$GCP_PROJECT" --zone="$GCP_ZONE" >/dev/null 2>&1 &&
+            { echo "::error::$VM still exists"; exit 1; }
+          left=$(gcloud compute disks list --project="$GCP_PROJECT" --filter="name=$VM" --format='value(name)')
+          [ -z "$left" ] || gcloud compute disks delete $left --project="$GCP_PROJECT" --zone="$GCP_ZONE" --quiet
+          echo "deleted $VM and its disk"
+
+  canary:
+    needs: [trust, build, vm]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          TRUSTED: ${{ needs.trust.outputs.trusted }}
+          BUILD: ${{ needs.build.result }}
+          VM: ${{ needs.vm.result }}
+        run: |
+          if [ "$TRUSTED" != true ]; then
+            echo "::error::The cloud canary runs only for branches of mklikushin/xnulinux pushed by mklikushin. Review the change, push it to a branch here and open the pull request from that branch."
+            exit 1
+          fi
+          echo "build: $BUILD, vm: $VM"
+          [ "$BUILD" = success ] && [ "$VM" = success ]

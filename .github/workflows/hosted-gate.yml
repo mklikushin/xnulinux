@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# One required check for all of the GitHub-hosted workflows: waits for every other workflow run this event started on
+# the same commit and passes only when each of them ended in success (or was skipped). Branch protection on main
+# requires this check ("hosted") and the cloud canary's ("canary"), so a path-filtered workflow that does not run for a
+# change never blocks it, and one that runs and fails always does.
+#
+# SECURITY: no secrets, no cloud credentials, no checkout. The token can only read check and workflow-run state.
+# It runs for fork pull requests too (after a maintainer approves the run), because it executes nothing of theirs.
+name: hosted-gate
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  actions: read
+  checks: read
+concurrency:
+  group: hosted-gate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  hosted:
+    name: hosted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Wait for the other hosted workflows on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          EVENT: ${{ github.event_name }}
+          SELF_RUN: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # The canary reports its own required check; this gate covers everything else.
+          skip='^(hosted-gate|canary|canary-sweeper)$'
+          sleep 30   # every workflow of the event is queued by now
+          while :; do
+            gh api --paginate "repos/$REPO/actions/runs?head_sha=$SHA&event=$EVENT&per_page=100" \
+              --jq '.workflow_runs[] | [.id, .name, .status, (.conclusion // "-"), .run_attempt] | @tsv' > runs.tsv
+            # the newest attempt of each workflow only (a re-run replaces the earlier one)
+            awk -F'\t' -v self="$SELF_RUN" -v skip="$skip" '$1 != self && $2 !~ skip' runs.tsv |
+              sort -t$'\t' -k2,2 -k1,1nr | awk -F'\t' '!seen[$2]++' > current.tsv
+            pending=$(awk -F'\t' '$3 != "completed"' current.tsv | wc -l)
+            echo "$(date -u +%T) $(wc -l < current.tsv) workflow(s), $pending still running"
+            [ "$pending" -eq 0 ] && break
+            sleep 30
+          done
+          echo "--- results"
+          column -t -s$'\t' current.tsv || cat current.tsv
+          bad=$(awk -F'\t' '$4 !~ /^(success|skipped|neutral)$/' current.tsv)
+          if [ -n "$bad" ]; then
+            echo "::error::hosted workflow(s) did not pass:"; echo "$bad"
+            exit 1
+          fi
+          [ -s current.tsv ] || { echo "::error::no hosted workflow ran for $SHA ($EVENT)"; exit 1; }
+          echo "all hosted workflows passed"

@@ -8,15 +8,20 @@ on:
   workflow_dispatch:
   push:
     branches: [ci/arm64-portability]
+permissions:
+  contents: read
 defaults:
   run:
     shell: bash
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   smoke:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 300
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Host facts
         run: |
           set -x
@@ -120,7 +125,7 @@ jobs:
             echo "=== $a -> $h: $(awk -v t=$h '(($1 "") <= (t "")) {s=$0; next} {print s; exit}' /tmp/nm.txt)"
             llvm-objdump -d --no-show-raw-insn --start-address=$(printf 0x%x $((v - 48))) --stop-address=$(printf 0x%x $((v + 16))) $K 2>/dev/null | tail -18
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: kernel-log
