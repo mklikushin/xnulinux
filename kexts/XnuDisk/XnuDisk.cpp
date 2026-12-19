@@ -29,7 +29,6 @@ extern "C" {
 typedef void (*linux64_disk_handler_t)(void *arg);
 uint64_t linux64_disk_size(void);
 long linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long offset);
-long linux64_disk_discard(unsigned long offset, unsigned long length);
 void linux64_disk_set_handler(linux64_disk_handler_t handler, void *arg);
 long linux64_disk_submit(unsigned int op, void *buffer, unsigned long length, unsigned long offset, unsigned int *slot_out);
 long linux64_disk_complete(unsigned int slot, void *buffer, unsigned long length, long *res_out);
@@ -37,7 +36,7 @@ long linux64_disk_complete(unsigned int slot, void *buffer, unsigned long length
 
 namespace {
 constexpr UInt64 kBlockSize = 512;                     // the partition table's LBA size as the host tools wrote it
-constexpr IOByteCount kBounce = LINUX64_DISK_ASYNC_MAX; // the largest piece one async op moves (128 KiB)
+constexpr IOByteCount kBounce = LINUX64_DISK_ASYNC_MAX; // the largest piece one async op moves (1 MiB)
 constexpr unsigned kBounceSlots = 4;                   // concurrent XNU I/O threads sharing bounce buffers
 constexpr long kLinuxEagain = -11;
 }
@@ -226,8 +225,11 @@ long XnuDisk::runAsyncOp(unsigned int op, void *buf, unsigned long len, unsigned
         IOLockUnlock(fWaitLock);
         long res = 0;
         long err = linux64_disk_complete(slot, buf, len, &res);
-        if (err != kLinuxEagain)
+        if (err != kLinuxEagain) {
+            // The worker signals DONE, but only this reap makes a slot available.
+            diskEvent(this);
             return err == 0 ? res : err;
+        }
         IOLockLock(fWaitLock);
         if (fDoneGen == gen)
             IOLockSleep(fWaitLock, &fWaitEvent, THREAD_UNINT);
@@ -275,7 +277,8 @@ IOReturn XnuDisk::doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 extentsCou
             continue;
         if (start > fBlocks || count > fBlocks - start)
             return kIOReturnBadArgument;
-        linux64_disk_discard(start * fBlockSize, count * fBlockSize);
+        if (runAsyncOp(LINUX64_DISK_OP_DISCARD, nullptr, count * fBlockSize, start * fBlockSize) < 0)
+            return kIOReturnIOError;
     }
     return kIOReturnSuccess;
 }

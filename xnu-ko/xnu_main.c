@@ -318,7 +318,8 @@ static struct dk_async_slot {
 	unsigned long len;
 	long res;
 } dk_slots[DISK_ASYNC_SLOTS];
-static unsigned char dk_bounce[DISK_ASYNC_SLOTS][DISK_ASYNC_CHUNK];
+static unsigned char dk_bounce[DISK_ASYNC_SLOTS][DISK_ASYNC_CHUNK] __attribute__((aligned(4096)));
+static unsigned dk_next_worker;
 static void *dk_workers[DISK_ASYNC_WORKERS];
 static int dk_worker_count;
 static volatile unsigned long dk_work_pending;
@@ -1660,12 +1661,24 @@ static int dk_worker_step(void)
 		__atomic_sub_fetch(&dk_work_pending, 1, __ATOMIC_SEQ_CST);
 		if (!dk_file)
 			res = -6;
-		else if (s->op == LINUX64_DISK_OP_SYNC)
+		else if (s->op == LINUX64_DISK_OP_DISCARD) {
+			int kb = READ_ONCE(disk_discard_min_kb);
+			res = READ_ONCE(disk_discard) && (kb <= 0 || s->len >= ((unsigned long)kb << 10)) ?
+				fki_file_discard_host(dk_file, s->off, s->len) : 0;
+		} else if (s->op == LINUX64_DISK_OP_SYNC)
 			res = fki_file_fsync(dk_file);
-		else if (s->op == LINUX64_DISK_OP_WRITE)
-			res = fki_file_pwrite(dk_file, dk_bounce[i], s->len, s->off);
-		else
-			res = fki_file_pread(dk_file, dk_bounce[i], s->len, s->off);
+		else {
+			void *file = READ_ONCE(disk_dio) && dk_dio_file && !((s->off | s->len) & 4095) ?
+				dk_dio_file : dk_file;
+			do {
+				res = s->op == LINUX64_DISK_OP_WRITE ?
+					fki_file_pwrite(file, dk_bounce[i], s->len, s->off) :
+					fki_file_pread(file, dk_bounce[i], s->len, s->off);
+				if (file == dk_file || (res != -22 && res != -95))
+					break;
+				file = dk_file; /* direct I/O unsupported for this range */
+			} while (1);
+		}
 		s->res = res;
 		__atomic_store_n(&s->state, DK_SLOT_DONE, __ATOMIC_RELEASE);
 		fki_event_raise(FKI_EVENT_DISK);
@@ -1688,8 +1701,7 @@ static int dk_worker_fn(void *arg)
 static void dk_workers_start(void)
 {
 	int ncpus = fki_num_cpus();
-	int host_base = cpus < ncpus ? cpus : ncpus - 1;
-	int host_span = cpus < ncpus ? ncpus - cpus : 1;
+	int host_span = ncpus - cpus;
 
 	dk_work_pending = 0;
 	for (unsigned i = 0; i < DISK_ASYNC_SLOTS; i++)
@@ -1698,8 +1710,9 @@ static void dk_workers_start(void)
 	if (!dk_file)
 		return;
 	for (int w = 0; w < DISK_ASYNC_WORKERS; w++) {
-		int cpu = host_base + (w % host_span);
-		void *t = fki_thread_start(dk_worker_fn, 0, cpu, "xnu-disk");
+		void *t = host_span > 0 ?
+			fki_thread_start(dk_worker_fn, 0, cpus + w % host_span, "xnu-disk") :
+			fki_thread_start_host(dk_worker_fn, 0, "xnu-disk");
 		if (t)
 			dk_workers[dk_worker_count++] = t;
 	}
@@ -1724,9 +1737,12 @@ static long disk_async_submit(struct linux64_disk_op *q)
 
 	if (!dk_file || !dk_worker_count)
 		return -6;
-	if (q->op != LINUX64_DISK_OP_READ && q->op != LINUX64_DISK_OP_WRITE && q->op != LINUX64_DISK_OP_SYNC)
-		return -22;
-	if (q->op != LINUX64_DISK_OP_SYNC) {
+	if (q->op == LINUX64_DISK_OP_DISCARD) {
+		if (q->off >= dk_size || q->len > dk_size - q->off)
+			return -22;
+	} else if (q->op != LINUX64_DISK_OP_SYNC) {
+		if (q->op != LINUX64_DISK_OP_READ && q->op != LINUX64_DISK_OP_WRITE)
+			return -22;
 		if (q->len > DISK_ASYNC_CHUNK || (q->len && !q->buf))
 			return -22;
 	}
@@ -1745,10 +1761,11 @@ static long disk_async_submit(struct linux64_disk_op *q)
 	if (q->op == LINUX64_DISK_OP_WRITE && q->len)
 		x_memcpy(dk_bounce[i], q->buf, (unsigned long)q->len);
 	xnu_disk_events = FKI_EVENT_DISK;
-	__atomic_store_n(&dk_slots[i].state, DK_SLOT_PENDING, __ATOMIC_RELEASE);
+	/* Account before publishing so a running worker cannot decrement from zero. */
 	__atomic_add_fetch(&dk_work_pending, 1, __ATOMIC_SEQ_CST);
-	for (int w = 0; w < dk_worker_count; w++)
-		fki_thread_wake(dk_workers[w]);
+	__atomic_store_n(&dk_slots[i].state, DK_SLOT_PENDING, __ATOMIC_RELEASE);
+	unsigned w = __atomic_fetch_add(&dk_next_worker, 1, __ATOMIC_RELAXED);
+	fki_thread_wake(dk_workers[w % dk_worker_count]);
 	q->slot = i;
 	return 0;
 }
@@ -4144,13 +4161,13 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		}
 	}
 	{	/* the helpers run where XNU does not: a CPU running XNU lets Linux in only at XNU's calls into the host */
-		int host_cpu = cpus < fki_num_cpus() ? cpus : fki_num_cpus() - 1;
-		if (monitor_cpu == -2)
-			monitor_cpu = host_cpu;
-		if (xnu_dbg && monitor_cpu >= 0)
-			monitor = fki_thread_start(monitor_fn, 0, monitor_cpu, "xnu-monitor");
+		int host_cpu = monitor_cpu >= 0 ? monitor_cpu : (cpus < fki_num_cpus() ? cpus : -1);
+		if (xnu_dbg && monitor_cpu != -1)
+			monitor = host_cpu < 0 ? fki_thread_start_host(monitor_fn, 0, "xnu-monitor") :
+				fki_thread_start(monitor_fn, 0, host_cpu, "xnu-monitor");
 		if (xnu_fb_ready() && fb_dump && fb_dump[0] && fb_dump_ms > 0)
-			fb_thread = fki_thread_start(fb_fn, 0, monitor_cpu >= 0 ? monitor_cpu : host_cpu, "xnu-fb");
+			fb_thread = host_cpu < 0 ? fki_thread_start_host(fb_fn, 0, "xnu-fb") :
+				fki_thread_start(fb_fn, 0, host_cpu, "xnu-fb");
 		if (!sparse_mem)
 			xnu_fb_register();
 		if (sparse_mem && sparse_active)

@@ -247,6 +247,7 @@ void fki_file_close(void *file);
 /* Read, write, or fsync a host file from ordinary Linux context (a host thread, not inside fki_enter()). */
 long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off);
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off);
+int fki_file_discard_host(void *file, fki_u64 off, unsigned long len);
 long fki_file_fsync(void *file);
 /*
  * A host call (from inside fki_enter()): len bytes at req to the Linux service reading /dev/xnu-hostcall, its reply into
