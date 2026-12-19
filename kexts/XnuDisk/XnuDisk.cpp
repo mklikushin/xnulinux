@@ -36,7 +36,7 @@ long linux64_disk_complete(unsigned int slot, void *buffer, unsigned long length
 
 namespace {
 constexpr UInt64 kBlockSize = 512;                     // the partition table's LBA size as the host tools wrote it
-constexpr IOByteCount kBounce = LINUX64_DISK_ASYNC_MAX; // the largest piece one async op moves (128 KiB)
+constexpr IOByteCount kBounce = LINUX64_DISK_ASYNC_MAX; // the largest piece one async op moves (1 MiB)
 constexpr unsigned kBounceSlots = 4;                   // concurrent XNU I/O threads sharing bounce buffers
 constexpr long kLinuxEagain = -11;
 }

@@ -110,7 +110,7 @@ unsigned long fki_regs_reg(void *regs, unsigned int n) { return 0; }
 void fki_regs_set_pc(void *regs, unsigned long pc) {}
 void fki_regs_set_reg(void *regs, unsigned int n, unsigned long v) {}
 /* no helper thread runs, no network or host calls in a test; the rest as fki_arm64.c answers for an EL0 host's calls */
-static unsigned int host_woken_mask;
+static unsigned int host_woken_mask, host_wakes;
 void *fki_thread_start(int (*fn)(void *), void *arg, int cpu, const char *name) { return (void *)(unsigned long)(cpu + 1); }	/* made, and never run */
 static unsigned host_disk_threads;
 void *fki_thread_start_host(int (*fn)(void *), void *arg, const char *name)
@@ -127,6 +127,7 @@ void fki_thread_wait_timeout(const volatile unsigned long *flag, unsigned int ms
 void fki_thread_wake(void *thread)
 {
 	unsigned long id = (unsigned long)thread;
+	host_wakes++;
 	if (id >= 1 && id <= 32)
 		host_woken_mask |= 1u << (id - 1);
 }
@@ -155,8 +156,13 @@ long fki_file_rw_direct_pages(void *file, void *dio_file, int write, void *xnu_b
 int fki_file_discard_host(void *file, fki_u64 off, unsigned long len) { return -95; }
 int fki_file_discard(void *file, fki_u64 off, unsigned long len) { return -95; }
 long fki_file_fsync(void *file) { host_syncs++; return host_sync; }
+static int direct_attempts;
 long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off)
 {
+	if (file == &direct_attempts) {
+		direct_attempts++;
+		return -22;
+	}
 	if (!file || off + len > sizeof(host_disk_buf)) return -5;
 	memcpy(buf, host_disk_buf + off, len);
 	return (long)len;
@@ -1254,7 +1260,9 @@ static void disk_async_in_run(void)
 
 	/* Submit a write, observe -EAGAIN while pending, step worker, verify event + completion. */
 	q = (struct linux64_disk_op){ .op = LINUX64_DISK_OP_WRITE, .off = 64, .len = 14, .buf = msg, .result = 1 };
+	host_wakes = 0;
 	xnu_hook(LINUX64_CALL_DISK_SUBMIT, (unsigned long)&q, 0);
+	CK(host_wakes == 1, "expected one worker wake");
 	CK(q.result == 0 && q.slot < DISK_ASYNC_SLOTS, "async write submit: %lld slot %u", (long long)q.result, q.slot);
 	unsigned int wslot = q.slot;
 	q = (struct linux64_disk_op){ .slot = wslot, .result = 1 };
@@ -1284,6 +1292,14 @@ static void disk_async_in_run(void)
 	CK(!q.result && dk_worker_step(), "discard not queued");
 	xnu_hook(LINUX64_CALL_DISK_COMPLETE, (unsigned long)&q, 0);
 	CK(q.result == -95, "discard worker error lost");
+
+	/* An aligned read tries the direct descriptor and retries unsupported I/O buffered. */
+	dk_dio_file = &direct_attempts;
+	q = (struct linux64_disk_op){ .op = LINUX64_DISK_OP_READ, .len = 4096, .buf = dk_bounce[0] };
+	CK(!disk_async_submit(&q) && dk_worker_step(), "aligned read not queued");
+	q.buf = NULL;
+	CK(disk_async_complete(&q) == 4096 && direct_attempts == 1, "direct read fallback failed");
+	dk_dio_file = NULL;
 
 	/* Sync success and -EIO propagation. */
 	host_sync = 0; host_syncs = 0;

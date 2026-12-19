@@ -318,7 +318,8 @@ static struct dk_async_slot {
 	unsigned long len;
 	long res;
 } dk_slots[DISK_ASYNC_SLOTS];
-static unsigned char dk_bounce[DISK_ASYNC_SLOTS][DISK_ASYNC_CHUNK];
+static unsigned char dk_bounce[DISK_ASYNC_SLOTS][DISK_ASYNC_CHUNK] __attribute__((aligned(4096)));
+static unsigned dk_next_worker;
 static void *dk_workers[DISK_ASYNC_WORKERS];
 static int dk_worker_count;
 static volatile unsigned long dk_work_pending;
@@ -1666,10 +1667,18 @@ static int dk_worker_step(void)
 				fki_file_discard_host(dk_file, s->off, s->len) : 0;
 		} else if (s->op == LINUX64_DISK_OP_SYNC)
 			res = fki_file_fsync(dk_file);
-		else if (s->op == LINUX64_DISK_OP_WRITE)
-			res = fki_file_pwrite(dk_file, dk_bounce[i], s->len, s->off);
-		else
-			res = fki_file_pread(dk_file, dk_bounce[i], s->len, s->off);
+		else {
+			void *file = READ_ONCE(disk_dio) && dk_dio_file && !((s->off | s->len) & 4095) ?
+				dk_dio_file : dk_file;
+			do {
+				res = s->op == LINUX64_DISK_OP_WRITE ?
+					fki_file_pwrite(file, dk_bounce[i], s->len, s->off) :
+					fki_file_pread(file, dk_bounce[i], s->len, s->off);
+				if (file == dk_file || (res != -22 && res != -95))
+					break;
+				file = dk_file; /* direct I/O unsupported for this range */
+			} while (1);
+		}
 		s->res = res;
 		__atomic_store_n(&s->state, DK_SLOT_DONE, __ATOMIC_RELEASE);
 		fki_event_raise(FKI_EVENT_DISK);
@@ -1752,10 +1761,11 @@ static long disk_async_submit(struct linux64_disk_op *q)
 	if (q->op == LINUX64_DISK_OP_WRITE && q->len)
 		x_memcpy(dk_bounce[i], q->buf, (unsigned long)q->len);
 	xnu_disk_events = FKI_EVENT_DISK;
-	__atomic_store_n(&dk_slots[i].state, DK_SLOT_PENDING, __ATOMIC_RELEASE);
+	/* Account before publishing so a running worker cannot decrement from zero. */
 	__atomic_add_fetch(&dk_work_pending, 1, __ATOMIC_SEQ_CST);
-	for (int w = 0; w < dk_worker_count; w++)
-		fki_thread_wake(dk_workers[w]);
+	__atomic_store_n(&dk_slots[i].state, DK_SLOT_PENDING, __ATOMIC_RELEASE);
+	unsigned w = __atomic_fetch_add(&dk_next_worker, 1, __ATOMIC_RELAXED);
+	fki_thread_wake(dk_workers[w % dk_worker_count]);
 	q->slot = i;
 	return 0;
 }
