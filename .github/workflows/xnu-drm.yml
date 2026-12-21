@@ -11,7 +11,7 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: xnudrmd
         run: make -C gpu/xnu-drm VIRGL=0
       - name: The Makefile and the virglrenderer backend

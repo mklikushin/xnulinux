@@ -22,6 +22,6 @@ jobs:
         os: [ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: A host call that changes every FP/SIMD register
         run: uname -sm; cc --version | head -1; bash tests/xnu-patches/hostcall-fp.sh
