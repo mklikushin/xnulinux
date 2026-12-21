@@ -49,9 +49,16 @@ ninja -C "$BUILD_DIR" install
 # Mesa's entry point tables name every Vulkan function weakly, and the ones this driver lacks stay undefined: on macOS
 # each is then looked up by name in every image of the process when the driver is loaded, and found in none. Defined as
 # 0 at link time (private, absolute), they are not looked up at all; an entry point the driver lacks is still null.
+# Only the weak ones: a name that is not weak is a function the driver calls and no library gave it, and defined as 0 it
+# would load and crash at the call.
 DYLIB="$PREFIX/lib/libvulkan_lvp.dylib"
 NULLS_TXT="$BUILD_DIR/nulls.txt"
-nm -arch arm64 -u -m "$DYLIB" | sed -n 's/.* \(_[A-Za-z0-9_]*\) (dynamically looked up)$/\1/p' > "$NULLS_TXT"
+nm -arch arm64 -u -m "$DYLIB" > "$BUILD_DIR/undefined.txt"
+grep ' (dynamically looked up)$' "$BUILD_DIR/undefined.txt" > "$BUILD_DIR/lookups.txt" || true
+if grep -v ' weak external ' "$BUILD_DIR/lookups.txt" > "$BUILD_DIR/strong.txt"; then
+  echo "arm64: the driver uses names that no library it is linked with defines:" >&2; cat "$BUILD_DIR/strong.txt" >&2; exit 1
+fi
+sed -n 's/.* weak external \(_[A-Za-z0-9_]*\) (dynamically looked up)$/\1/p' "$BUILD_DIR/lookups.txt" > "$NULLS_TXT"
 if [ -s "$NULLS_TXT" ]; then
   awk '{ print "\t.private_extern " $1 "\n\t.globl " $1 "\n" $1 " = 0" }' "$NULLS_TXT" > "$BUILD_DIR/nulls.S"
   /usr/bin/clang -arch arm64 -c "$BUILD_DIR/nulls.S" -o "$BUILD_DIR/nulls.o"

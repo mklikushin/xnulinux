@@ -1,7 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
 # The GPU build scripts up to where they hand over to the real build: gpu/venus/build-linux.sh and build-darwin.sh,
-# gpu/xnu-cpu-metal/scripts/fetch-sources.sh, tools/dgx-spark/gpu/build-virglrenderer.sh. The scripts run as they are;
+# gpu/xnu-cpu-metal/scripts/fetch-sources.sh, build-lavapipe.sh and build-lavapipe-arm64e.sh,
+# tools/dgx-spark/gpu/build-virglrenderer.sh. The scripts run as they are;
 # curl, tar, meson, ninja, git, uv and the rest are stand-ins. curl "downloads" a recognisable file, or stops half way
 # as a transfer that is cut does; tar takes only what a whole download left; meson refuses a prefix that is not an
 # absolute path, as the real one does.
@@ -93,6 +94,26 @@ check 'fetch-sources.sh, the unpacking failing half way: it stops, and src/mesa 
 rm "$T/tar-fails"
 /bin/bash "$M/scripts/fetch-sources.sh" > "$T/out" 2>&1; s=$?
 check '... the next run unpacks it whole' [ $s = 0 -a -e "$M/src/mesa/meson.build" -a ! -e "$M/src/mesa/half-unpacked" ]
+
+# ---- gpu/xnu-cpu-metal/scripts/build-lavapipe.sh, build-lavapipe-arm64e.sh: a name looked up at load that is not weak
+mkdir -p "$M/build/pyvenv/bin"	# first in the scripts' own PATH
+cp "$T/bin/meson" "$T/bin/ninja" "$M/build/pyvenv/bin/"
+printf '#!/bin/sh\necho 1\n' > "$M/build/pyvenv/bin/sysctl"
+cat > "$M/build/pyvenv/bin/nm" <<'EOF'
+#!/bin/sh
+echo "                 (undefined) weak external _lvp_Absent (dynamically looked up)"
+echo "                 (undefined) external _lvp_called (dynamically looked up)"
+echo "                 (undefined) external _malloc (from libSystem)"
+EOF
+chmod +x "$M/build/pyvenv/bin/sysctl" "$M/build/pyvenv/bin/nm"
+for a in arm64:build-lavapipe.sh:mesa-lvp arm64e:build-lavapipe-arm64e.sh:mesa-lvp-arm64e; do
+  arch=${a%%:*}; dir=$M/build/${a##*:}; script=${a#*:}; script=${script%:*}; mkdir -p "$dir"
+  /bin/bash "$M/scripts/$script" > "$T/out" 2>&1; s=$?
+  check "$script, a function the driver calls and no library defines: it stops and names it" \
+    eval '[ $s = 1 ] && grep -q "^$arch: the driver uses names that no library" "$T/out" && grep -q " _lvp_called " "$T/out"'
+  check '... names neither the weak one nor what a library has, and defines nothing as 0' \
+    eval '! grep -q -e _lvp_Absent -e _malloc "$T/out" && [ ! -e "$dir/nulls.S" ]'
+done
 
 # ---- gpu/venus/build-darwin.sh: uv where its installer puts it (~/.local/bin), which the script's own PATH leaves out
 if [ -x /opt/homebrew/bin/python3 ]; then
